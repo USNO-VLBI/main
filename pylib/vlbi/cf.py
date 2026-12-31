@@ -13,12 +13,11 @@ usage:
 * `eval(...).maybe` properties need additional keywords to disambiguate
 '''
 
-from typing import Any, Iterable, List, Mapping, Set, Union
 import argparse
-import collections.abc
+from typing import Any
+from collections.abc import Iterable, MutableSequence
 import datetime
 import io
-import operator
 import re
 import sys
 
@@ -27,30 +26,37 @@ STR_ARRAY_TOKENS = {'samplers'}
 RE_CHAN = re.compile(r'^[a-zA-Z_%][+-]?$')
 RE_COMMENT = re.compile(r'\*[^\n]*')
 RE_TOKEN = re.compile(r'<>|[<>()]|[^<>()\s]+')
-SAME_AS_START = object()
 UTC_000_000000 = datetime.timedelta(-1)
 UTC_999_999999 = datetime.timedelta(1002, 16839)
-_PROPERTY = lambda i, doc: property(operator.itemgetter(i), doc=doc)
+
+_SAME_AS_START = object
+'''Type for `cf.SAME_AS_START`'''
+
+SAME_AS_START = _SAME_AS_START()
+'''Indicates the same time as the start time'''
+
 
 class Alias(int):
     '''CF file integer with text alias'''
 
+    # wanna see a cool trick?
     def __new__(cls, value: int, text: str):
+        # create a new integer, and assign this wrapper class to it
         x = super().__new__(cls, value)
-        x.text: str = text
+        # assign a text attribute, ignore the type checker's spurious complaint
+        x.text: str = text  # type: ignore
+        # and return the new "int" with class-like .text property
         return x
 
     def __repr__(self) -> str:
-        return f'{self.__class__.__name__}({int(self)}, {self.text!r})'
+        text = f'{self.text!r}'  # type: ignore because we know int.text is okay
+        return f'{self.__class__.__name__}({int(self)}, {text})'
 
     def __str__(self) -> str:
-        return self.text
+        return self.text  # type: ignore because we know int.text is okay
 
 ALIASES = {
-    'true': Alias(1, 'true'),
-    'false': Alias(0, 'false'),
-    'keep': Alias(32767, 'keep'),
-    'discard': Alias(0, 'discard')
+    'true': Alias(1, 'true'), 'false': Alias(0, 'false'), 'keep': Alias(32767, 'keep'), 'discard': Alias(0, 'discard')
 }
 
 def utc_epoch(delta: datetime.timedelta) -> str:
@@ -77,21 +83,27 @@ def utc_timedelta(text: str) -> datetime.timedelta:
 class Condition:
     '''CF file conditional statement'''
 
-    def eval(self, **kwargs) -> bool:
-        '''Evaluation based on keywork arguments'''
+    def eval(self, **kwargs) -> bool | None:
+        '''Evaluation based on keyword arguments
+
+        - `True` means the condition applies
+        - `False` means the condition does not apply
+        - `None` means there is insufficient information available
+          with which to decide if the condition applies or not
+        '''
         raise NotImplementedError
 
-    def __and__(self, o: Union['Condition', 'Conditions']):
+    def __and__(self, o: 'Condition | Conditions'):
         '''Create conditions with AND'''
         return AND(self, o)
 
-    def __or__(self, o: Union['Condition', 'Conditions']):
+    def __or__(self, o: 'Condition | Conditions'):
         return OR(self, o)
 
-class Conditions(Condition, collections.abc.MutableSequence):
+class Conditions(Condition, MutableSequence):
     '''CF file conditional statement (abstract)'''
 
-    def __init__(self, *conditions: Union[Condition, 'Conditions']):
+    def __init__(self, *conditions: 'Condition | Conditions'):
         self._terms = []
         for i in conditions:
             if isinstance(i, self.__class__):
@@ -99,15 +111,21 @@ class Conditions(Condition, collections.abc.MutableSequence):
             else:
                 self._terms.append(i)
 
-    def eval(self, **kwargs) -> bool:
-        '''Evaluation based on keywork arguments'''
+    def eval(self, **kwargs) -> bool | None:
+        '''Evaluation based on keyword arguments
+
+        - `True` means the conditions apply overall
+        - `False` means the conditions do not apply overall
+        - `None` means there is insufficient information available
+          with which to decide if the conditions apply overall or not
+        '''
         raise NotImplementedError
 
-    def __and__(self, o: Union[Condition, 'Conditions']):
+    def __and__(self, o: 'Condition |Conditions'):
         '''Create conditions with AND'''
         return AND(self, o)
 
-    def __or__(self, o: Union[Condition, 'Conditions']):
+    def __or__(self, o: 'Condition | Conditions'):
         return OR(self, o)
 
     def insert(self, i: int, condition: Condition):
@@ -135,7 +153,7 @@ class Bool(Condition):
         self._value = bool(value)
 
     def eval(self, **kwargs) -> bool:
-        '''Always true for TRUE'''
+        '''Always True for TRUE, False for FALSE'''
         return self._value
 
     def __repr__(self) -> str:
@@ -146,8 +164,13 @@ TRUE, FALSE = Bool(True), Bool(False)
 class AND(Conditions):
     '''CF file `and` conditional statement'''
 
-    def eval(self, **kwargs) -> bool:
-        '''Evaluation based on keywork arguments'''
+    def eval(self, **kwargs) -> bool | None:
+        '''Evaluation based on keyword arguments
+
+        - `True` means all sub-conditions evaluated `True`
+        - `False` means at least one sub-condition evaluated `False`
+        - `None` means insufficient information, e.g. mix of `True` and `None`
+        '''
         result = True if self else None
         for i in (c.eval(**kwargs) for c in self):
             if i is None:
@@ -157,15 +180,18 @@ class AND(Conditions):
         return result
 
     def __str__(self) -> str:
-        return (' and '.join(
-            (f'({c})' if isinstance(c, OR) else str(c)) for c in self
-        ))
+        return (' and '.join((f'({c})' if isinstance(c, OR) else str(c)) for c in self))
 
 class OR(Conditions):
     '''CF file `or` conditional statement'''
 
-    def eval(self, **kwargs) -> bool:
-        '''Evaluation based on keywork arguments'''
+    def eval(self, **kwargs) -> bool | None:
+        '''Evaluation based on keyword arguments
+
+        - `True` means at least one sub-conditions evaluated `True`
+        - `False` means all sub-conditions evaluated `False`
+        - `None` means insufficient information, e.g. mix of `False` and `None`
+        '''
         result = False if self else None
         for i in (c.eval(**kwargs) for c in self):
             if i is None:
@@ -183,14 +209,20 @@ class NOT(Conditions):
     def __init__(self, term: Condition):
         super().__init__(term)
 
-    def eval(self, **kwargs) -> bool:
-        '''Evaluation based on keywork arguments'''
-        return not self[0].eval(**kwargs)
+    def eval(self, **kwargs) -> bool | None:
+        '''Evaluation based on keyword arguments
 
-    def insert(self, i, x):
+        - `True` means sub-condition evaluated `False`
+        - `False` means sub-condition evaluated `True`
+        - `None` means sub-condition evaluated `None`
+        '''
+        sub_condition_eval = self[0].eval(**kwargs)
+        return None if sub_condition_eval is None else not sub_condition_eval
+
+    def insert(self, i, condition):
         if i != 0 or self._terms:
             raise IndexError(i)
-        self._terms.insert(i, x)
+        self._terms.insert(i, condition)
 
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}({self._terms[0]!r})'
@@ -215,12 +247,11 @@ class Prop(Condition):
             raise ValueError('str required for name and value')
         self.name, self.value = name, value
 
-    def eval(self, **kwargs) -> bool:
-        '''Evaluate to whether kwargs match property, None if N/A'''
+    def eval(self, **kwargs) -> bool | None:
+        '''Evaluate to whether kwargs match property, `None` if N/A'''
         if self.name not in kwargs:
             return None
-        r = re.escape(self.value).replace(r'\?', '.*').replace(r'\*', '.*')
-        return bool(re.match(r, kwargs[self.name]))
+        return bool(re.match(re.escape(self.value).replace(r'\?', '.*').replace(r'\*', '.*'), kwargs[self.name]))
 
     def __repr__(self) -> str:
         return f'{self.__class__.__name__}({self.name!r}, {self.value!r})'
@@ -234,9 +265,8 @@ class Scan(Condition):
     name = 'scan'
 
     def __init__(
-        self,
-        start: Union[str, datetime.timedelta, None],
-        stop: Union[str, datetime.timedelta, None] = SAME_AS_START
+        self, start: str | datetime.timedelta | None,
+        stop: str | datetime.timedelta | None | _SAME_AS_START = SAME_AS_START
     ):
         '''Initialize with two epoch offsets, understands `<` and `>`'''
         if isinstance(start, datetime.timedelta):
@@ -249,15 +279,20 @@ class Scan(Condition):
             stop = utc_epoch(stop)
         elif stop is not None and not isinstance(stop, str):
             raise TypeError('(str|timedelta|None) required for stop')
+        if start is None and stop is None:
+            raise TypeError('start and stop can not both be None')
         self.start, self.stop = start, stop
 
-    def eval(self, **kwargs) -> bool:
-        '''Evaluate to whether kwargs match property, None if N/A'''
+    def eval(self, **kwargs) -> bool | None:
+        '''Evaluate to whether kwargs match property, `None` if N/A'''
         if self.name not in kwargs:
             return None
-        t = kwargs[self.name]
-        t = utc_timedelta(t) if isinstance(t, str) else t
+        t0 = kwargs[self.name]
+        assert isinstance(t0, (str, datetime.timedelta))
+        t = utc_epoch(t0) if isinstance(t0, datetime.timedelta) else t0
         if self.start is None:
+            if self.stop is None:
+                raise TypeError('start and stop can not both be None')
             return t < self.stop
         if self.stop is None:
             return t > self.start
@@ -270,14 +305,16 @@ class Scan(Condition):
 
     def __str__(self) -> str:
         if self.start is None:
-            return f'scan < {utc_epoch(self.stop)}'
+            if self.stop is None:
+                raise TypeError('start and stop can not both be None')
+            return f'scan < {self.stop}'
         if self.stop is None:
-            return f'scan > {utc_epoch(self.start)}'
+            return f'scan > {self.start}'
         if self.start == self.stop:
-            return f'scan {utc_epoch(self.start)}'
-        return f'scan {utc_epoch(self.start)} to {utc_epoch(self.stop)}'
+            return f'scan {self.start}'
+        return f'scan {self.start} to {self.stop}'
 
-def _parse_condition(tokens: List[str], lazy: bool = False) -> Condition:
+def _parse_condition(tokens: list[str], lazy: bool = False) -> Condition:
     '''Conditional from reversed tokens'''
     the_list = []
     while True:
@@ -328,15 +365,23 @@ def _parse_condition(tokens: List[str], lazy: bool = False) -> Condition:
 class IF(tuple):
     '''CF file if / else block'''
 
-    condition: Condition = _PROPERTY(0, 'Conditional statement')
-    true: Mapping[str, Any] = _PROPERTY(1, 'Properties if true')
-    false: Mapping[str, Any] = _PROPERTY(2, 'Properties if false')
+    @property
+    def condition(self) -> Condition:
+        '''Conditional statement'''
+        return self[0]
+
+    @property
+    def true(self) -> dict[str, Any]:
+        '''Properties if true'''
+        return self[1]
+
+    @property
+    def false(self) -> dict[str, Any]:
+        '''Properties if false'''
+        return self[2]
 
     def __new__(
-        cls,
-        condition: condition = None,
-        true: Mapping[str, Any] = None,
-        false: Mapping[str, Any] = None
+        cls, condition: Condition | None = None, true: dict[str, Any] | None = None, false: dict[str, Any] | None = None
     ):
         if condition is None:
             condition = TRUE
@@ -344,12 +389,12 @@ class IF(tuple):
             raise TypeError('condition must be a condition')
         if true is None:
             true = {}
-        elif not isinstance(true, collections.abc.Mapping):
-            raise TypeError('true must be a Mapping class')
+        elif not isinstance(true, dict):
+            raise TypeError('true must be a dict class')
         if false is None:
             false = {}
-        elif not isinstance(false, collections.abc.Mapping):
-            raise TypeError('false must be a Mapping class')
+        elif not isinstance(false, dict):
+            raise TypeError('false must be a dict class')
         return tuple.__new__(cls, (condition, true, false))
 
     def has_prop(self, name: str) -> bool:
@@ -357,7 +402,7 @@ class IF(tuple):
         return name in self.true or name in self.false
 
     @property
-    def props(self) -> Set[str]:
+    def props(self) -> frozenset[str]:
         '''All property names, both true and false'''
         return frozenset(i for block in [self.true, self.false] for i in block)
 
@@ -417,26 +462,25 @@ class IF(tuple):
 class Eval(tuple):
     '''Results from CF.eval'''
 
-    match: Mapping[str, Any] = _PROPERTY(0, (
-        'Properties exactly matched by eval keywords'
-    ))
-    maybe: Mapping[str, Any] = _PROPERTY(1, (
-        'Properties partially matched by eval keywords but which '
-        'require additional keywords to fully match'
-    ))
+    @property
+    def match(self) -> dict[str, Any]:
+        '''Properties exactly matched by eval keywords'''
+        return self[0]
 
-    def __new__(
-        cls,
-        match: Mapping[str, Any] = None, maybe: Mapping[str, Any] = None
-    ):
+    @property
+    def maybe(self) -> dict[str, Any]:
+        '''Properties partially matched by eval keywords but which require additional keywords to fully match'''
+        return self[1]
+
+    def __new__(cls, match: dict[str, Any] | None = None, maybe: dict[str, Any] | None = None):
         if match is None:
             match = {}
-        elif not isinstance(match, collections.abc.Mapping):
-            raise TypeError('match must be a Mapping class')
+        elif not isinstance(match, dict):
+            raise TypeError('match must be a dict class')
         if maybe is None:
             maybe = {}
-        elif not isinstance(maybe, collections.abc.Mapping):
-            raise TypeError('maybe must be a Mapping class')
+        elif not isinstance(maybe, dict):
+            raise TypeError('maybe must be a dict class')
         return tuple.__new__(cls, (match, maybe))
 
     def has_prop(self, name: str) -> bool:
@@ -444,7 +488,7 @@ class Eval(tuple):
         return name in self.match or name in self.maybe
 
     @property
-    def props(self) -> Set[str]:
+    def props(self) -> frozenset[str]:
         '''All property names, both match and maybe'''
         return frozenset(i for block in [self.match, self.maybe] for i in block)
 
@@ -452,15 +496,15 @@ class Eval(tuple):
         name = self.__class__.__name__
         return f'{name}(match={self.match!r}, maybe={self.maybe!r})'
 
-class CF(collections.abc.MutableSequence):
+class CF(MutableSequence):
     '''HOPS fourfit configuration (CF) file'''
 
-    def __init__(self, src: Union[str, io.IOBase, Iterable] = None):
+    def __init__(self, src: str | io.IOBase | Iterable | None = None):
         '''Read CF file from file path, open text file, or content list'''
-        self._data = []
+        self._data: list[Any] = []
         self.read(src)
 
-    def read(self, src: Union[str, io.IOBase, Iterable] = None) -> 'CF':
+    def read(self, src: str | io.IOBase | Iterable | None = None) -> 'CF':
         '''Read in file path, open text file, or content list, return self'''
         if isinstance(src, str):
             with open(src) as file:
@@ -536,7 +580,7 @@ class CF(collections.abc.MutableSequence):
         return cls().read_text(text)
 
     def eval(self, **kwargs) -> Eval:
-        '''Evaluate relavent properties given conditions
+        '''Evaluate relevant properties given conditions
 
         kwargs  ({str: str, ...})  criteria for eval of conditions
         return  (Eval)  tuple-like of matched and possible properties
@@ -562,7 +606,7 @@ class CF(collections.abc.MutableSequence):
         return any(block.has_prop(name) for block in self)
 
     @property
-    def props(self) -> Set[str]:
+    def props(self) -> frozenset[str]:
         '''All property names, both true and false'''
         return frozenset(i for block in self for i in block.props)
 
@@ -589,10 +633,9 @@ class CF(collections.abc.MutableSequence):
 
 def main():
     '''Run script'''
-    A = argparse.ArgumentParser(description=__doc__.partition('\n')[0])
-    a = A.add_argument('path', nargs='?')
-    a.help = 'CF file path (default \'\' for STDIN)'
-    a = A.parse_args()
+    p = argparse.ArgumentParser(description=(__doc__ or '').partition('\n')[0])
+    a = p.add_argument('path', nargs='?', help='CF file path (default \'\' for STDIN)')
+    a = p.parse_args()
     try:
         cf = CF(a.path or sys.stdin)
     except Exception as e:

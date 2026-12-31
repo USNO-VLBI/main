@@ -33,9 +33,10 @@ ERROR: red text to stderr
 ```
 '''
 
-from typing import Iterable as _Iterable, Iterator as _Iterator
+from typing import (
+    Iterable as _Iterable, Iterator as _Iterator, TextIO as _TextIO, NoReturn as _NoReturn, overload as _overload
+)
 import datetime as _datetime
-import io as _io
 import os as _os
 import re as _re
 import sys as _sys
@@ -59,6 +60,21 @@ else:
         else:
             ROOT = _os.path.abspath('.')
 
+# find VLBI station name path
+if (CORRSTATIONS := _os.environ.get('CORRSTATIONS')) and _os.path.isdir(CORRSTATIONS):
+    CORRSTATIONS = _os.path.abspath(CORRSTATIONS)
+else:
+    for CORRSTATIONS in [
+        _os.path.join(ROOT, 'etc', 'station_names', 'ivs'),
+        _os.path.join(ROOT, 'etc', 'station_names'),
+        _os.path.join(ROOT, 'etc'),
+        ROOT
+    ]:
+        if _os.path.isdir(CORRSTATIONS):
+            break
+    else:
+        CORRSTATIONS = _os.path.abspath('.')
+
 # time and date tools
 
 MJD_EPOCH = _datetime.datetime(1858, 11, 17)
@@ -70,7 +86,7 @@ _RE_DATETIME = _re.compile(r'''
 ''', _re.X)
 
 def rgb(
-    r: float = None, g: float = None, b: float = None, bg: bool = False
+    r: float | None = None, g: float | None = None, b: float | None = None, bg: bool = False
 ) -> str:
     '''Get ANSI 256-color or 8-color code for RGB values (0-1)
 
@@ -81,7 +97,7 @@ def rgb(
     '''
     if r is None and g is None and b is None:
         return '\033[49m' if bg else '\033[39m'
-    r, g, b = (max(0, min(5, int(i * 6))) for i in (r, g, b))
+    r, g, b = (max(0, min(5, int((i or 0) * 6))) for i in (r, g, b))
     return f'\033[{48 if bg else 38};5;{16 + 36 * r + 6 * g + b}m'
 
 RE_ANSI = _re.compile(r'''
@@ -101,8 +117,8 @@ RE_ANSI = _re.compile(r'''
 ''', _re.S | _re.X)
 
 def write(
-    text: str, file: _io.TextIOBase = _sys.stdout,
-    *, color: bool = None, end: str = '\n', flush: bool = True
+    text: str, file: _TextIO = _sys.stdout,
+    *, color: bool | None = None, end: str = '\n', flush: bool = True
 ):
     '''Write line(s) to a file, strip ANSI codes and `\r`, and flush
 
@@ -178,7 +194,7 @@ _INFO_CACHE, _WARN_CACHE, _ERROR_CACHE = set(), set(), set()
 
 def info(
     text: str, verbose: bool = True, *,
-    color: bool = None, once: bool = False, nl: bool = True
+    color: bool | None = None, once: bool = False, nl: bool = True
 ):
     '''Show info to stderr with faint color
 
@@ -192,7 +208,7 @@ def info(
             return
         else:
             _INFO_CACHE.add(text)
-    if verbose:
+    if verbose and getattr(verbose, 'verbose', True):
         color = _sys.stderr.isatty() if color is None else color
         if color:
             if nl:
@@ -206,7 +222,7 @@ def info(
 
 def warn(
     text: str, verbose: bool = True, *,
-    color: bool = None, once: bool = False
+    color: bool | None = None, once: bool = False
  ):
     '''Show warning info
 
@@ -225,9 +241,17 @@ def warn(
         _sys.stderr.write(_i + 'WARNING: ' + text + i_)
         _sys.stderr.flush()
 
+@_overload
+def error(text: str, verbose: bool = True, *, color: bool | None = None, once: bool = False, exit: int) -> _NoReturn:
+    ...
+
+@_overload
+def error(text: str, verbose: bool = True, *, color: bool | None = None, once: bool = False, exit: None = None) -> None:
+    ...
+
 def error(
     text: str, verbose: bool = True, *,
-    color: bool = None, once: bool = False, exit: int = None
+    color: bool | None = None, once: bool = False, exit: int | None = None
 ):
     '''Show error message
 
@@ -256,7 +280,7 @@ _RE_CHAR = _re.compile(r'''
 
 def progress(
     text: str = '', verbose: bool = True, *,
-    bar: float = 0.0, nl: bool = False, color: bool = None
+    bar: float = 0.0, nl: bool = False, color: bool | None = None
 ):
     '''Display or clear in-line, updateable status text
 
@@ -286,15 +310,15 @@ def progress(
                     chars[0] = '\033[4m' + chars[0]
                     chars[n - 1] += '\033[24m'
                     text = ''.join(chars)
-            nl = '\n' if text and (color or nl) else ''
-            _sys.stderr.write(f'\r{text}\033[K{nl}')
+            newline = '\n' if text and (color or nl) else ''
+            _sys.stderr.write(f'\r{text}\033[K{newline}')
         else:
             _sys.stderr.write(f'{text}\n')
         _sys.stderr.flush()
 
 def pbar(
     items: _Iterable, verbose: bool = True, *,
-    color: bool = None, fmt: str = 'processing {I} / {n} ({p:7.2%})'
+    color: bool | None = None, fmt: str = 'processing {I} / {n} ({p:7.2%})'
 ) -> _Iterator:
     '''Iterate through `items` while showing a `progress()` bar
 
@@ -338,7 +362,7 @@ def pbar(
 class cd:
     '''Temporarily enter a path, which is a temp dir if `path=None`'''
 
-    def __init__(self, path: str = None):
+    def __init__(self, path: str | None = None):
         self._path = path
         self._prev = self._tmpdir = None
 
@@ -352,6 +376,7 @@ class cd:
             return self._tmpdir.__enter__()
 
     def __exit__(self, *args):
-        _os.chdir(self._prev)
-        if not self._path:
+        if self._prev:
+            _os.chdir(self._prev)
+        if (not self._path) and self._tmpdir:
             self._tmpdir.__exit__(*args)

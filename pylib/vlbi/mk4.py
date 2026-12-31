@@ -3,32 +3,32 @@
 '''Read Mark4 (Mk4) format binary files, e.g. from fringing
 
 usage:
-* Get data from an Mk4 binary file with `mk4.records`
-* Use `mk4.raw_records` to maintain order for editing
-* Parse file names with `PATH`, e.g. `PATH('Kv.X.1.abcdef').type == 2`
-* Convert dates to `datetime` with `date2datetime` and `dtype2datetime`
-* Scrape details with `stat`, `get_pol`, and `get_ps`
+- Get data from an Mk4 binary file with `mk4.records`
+- Use `mk4.raw_records` to maintain order for editing
+- Parse file names with `PATH`, e.g. `PATH('Kv.X.1.abcdef').type == 2`
+- Convert dates to `datetime` with `date2datetime` and `dtype2datetime`
+- Scrape details with `stat`, `get_pol`, and `get_ps`
 
 compatibility:
-* Supports type 1, 2, and 3 Mk4 files
-* Targets HOPS 3.17, and may need updating for later versions
-* Type 211 records are not supported
-* Type 221 records without padding are untested
-* Type 222 and 230 records are untested
+- Supports type 1, 2, and 3 Mk4 files
+- Targets HOPS 3.17, and may need updating for later versions
+- Type 211 records are not supported
+- Type 221 records without padding are untested
+- Type 222 and 230 records are untested
 
 credits:
-* Module written by Phillip Haftings, Astronomer, Navy USNO EO VLBI
-* HOPS Mk4 format developed by Haystack Observatory, MIT
-  * Mk4 format spec: https://www.haystack.mit.edu/tech/vlbi/hops/mk4_files.txt
-  * More complete documentation can be obtained by reading the HOPS source code
-* LZRW3-A compression format developed by Ross Williams
+- Module written by Phillip Haftings, Astronomer, Navy USNO EO VLBI
+- HOPS Mk4 format developed by Haystack Observatory, MIT
+  - Mk4 format spec: https://www.haystack.mit.edu/tech/vlbi/hops/mk4_files.txt
+  - More complete documentation can be obtained by reading the HOPS source code
+- LZRW3-A compression format developed by Ross Williams
 '''
 
 from datetime import datetime, timedelta
-from io import BytesIO
-from typing import Any, Callable, Iterable, Iterator, Mapping, Set, Tuple, Union
+from io import BytesIO, RawIOBase, BufferedIOBase
+from typing import Any, Literal, overload
+from collections.abc import Callable, Iterable, Iterator, Mapping
 import argparse
-import distutils.spawn
 import os
 import re
 import shlex
@@ -39,6 +39,18 @@ import sys
 import tempfile
 import types
 from numpy import dtype as _dtype, empty, frombuffer, ndarray, void
+
+NULL_VOID = void((), [])
+'''returned when skipping a record'''
+
+RECORDS = Mapping[int, list[void] | void | None]
+'''returned from `records(...)`'''
+
+BINARY_FILE = RawIOBase | BufferedIOBase
+'''open file that supports reading binary'''
+
+BYTES_LIKE = bytes | bytearray | memoryview
+'''anything that looks and acts like `bytes`'''
 
 _FMT_PS_NAME = '{exp}.{time:%Y-%j-%H%M%S}.{bl}.{band}.{pol}.{src}.{root}.{run}'
 _FMT_DATE = '%Y%j-%H%M%S'
@@ -57,21 +69,23 @@ RE_PATH = re.compile(r'''
     )\.([A-Z0-9]{6}|[a-z{][a-z]{5})$
 ''', re.X)
 
+
 class PATH:
     '''Parsed Mk4 file path
 
     `type` is one of:
-    * `0` schedule
-    * `1` visibilities
-    * `2` fringe
-    * `3` station
-    * `4` log
-    * `None` unrecognized
+    - `0` schedule
+    - `1` visibilities
+    - `2` fringe
+    - `3` station
+    - `4` log
+    - `None` unrecognized
     '''
 
     def __init__(
-        self, path: str = '', *, type: int = None, stations: str = None,
-        band: str = None, run: int = None, source: str = None, root: str = None
+        self, path: str = '', *,
+        type: int | None = None, stations: str | None = None, band: str | None = None,
+        run: int | None = None, source: str | None = None, root: str | None = None
     ):
         if path and (r := RE_PATH.match(path)):
             root = r[6] if root is None else root
@@ -102,18 +116,16 @@ class PATH:
              ] if v is not None
         ) + ')')
 
+
 dtype_sky_coord = _dtype([
-    ('ra_hr', '>i2'), ('ra_min', '>i2'), ('ra_sec', '>f4'),
-    ('dec_deg', '>i2'), ('dec_min', '>i2'), ('dec_sec', '>f4'),
+    ('ra_hr', '>i2'), ('ra_min', '>i2'), ('ra_sec', '>f4'), ('dec_deg', '>i2'), ('dec_min', '>i2'), ('dec_sec', '>f4')
 ])
 dtype_cells = _dtype([('r', '>i4', 33), ('l', '>i4', 33)])
 dtype_chan = _dtype([
     ('index', '>i2'), ('sample_rate', '>u2'), ('sideband', 'c', 2),
     ('polarization', 'c', 2), ('freq', '>f8', 2), ('chan_id', 'S8', 2)
 ])
-dtype_date = _dtype([
-    ('y', '>i2'), ('d', '>i2'), ('H', '>i2'), ('M', '>i2'), ('S', '>f4')
-])
+dtype_date = _dtype([('y', '>i2'), ('d', '>i2'), ('H', '>i2'), ('M', '>i2'), ('S', '>f4')])
 dtype_ffit_chan = _dtype([('id', 'c'), ('unused', 'S1'), ('chans', '>i2', 4)])
 dtype_header = _dtype([('id', 'S3'), ('ver', 'S2'), ('fmt', 'B'), ('n', '>i2')])
 dtype_phasor_v0 = _dtype([('amp', '>f4'), ('phase', '>f4')])
@@ -123,95 +135,87 @@ dtype_sbandf = _dtype([('lsb', '>f4'), ('usb', '>f4')])
 dtype_sbweights = _dtype([('lsb', '>f8'), ('usb', '>f8')])
 dtype_sidebands = _dtype([('lsb', '>i2'), ('usb', '>i2')])
 
+
 dtype_record_000 = _dtype([
-    ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'S3'),
-    ('date', 'S16'), ('name', 'S40')
+    ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'S3'), ('date', 'S16'), ('name', 'S40')
 ])
 
-def dtype_record_101(f, skip=False):
+def dtype_record_101(f: BINARY_FILE, skip: bool = False) -> void:
     '''dtype generator for record type 101'''
     d = f.read(8)
     n = d[6] * 256 + d[7]
     l = 40 + 4 * n
     f.seek(l - 8 if skip else -8, 1)
     if skip:
-        return
+        return NULL_VOID
     result = empty(1, [
-        ('record_id', 'S3'), ('record_ver', 'S2'),
-        ('status', 'c'), ('n_blocks', '>i2'), ('index', '>i2'),
-        ('primary', '>i2'), ('chan_id', 'S8', 2),
-        ('corr_board', '>i2'), ('corr_slot', '>i2'), ('chan', '>i2', 2),
+        ('record_id', 'S3'), ('record_ver', 'S2'), ('status', 'c'), ('n_blocks', '>i2'), ('index', '>i2'),
+        ('primary', '>i2'), ('chan_id', 'S8', 2), ('corr_board', '>i2'), ('corr_slot', '>i2'), ('chan', '>i2', 2),
         ('post_mortem', '>i4'), ('blocks', '>i4', (n,))
     ])
     if f.readinto(result) != result.itemsize:
         raise EOFError('end of file reached while reading record 101')
     return result[0]
 
-def dtype_record_110(f, skip=False):
+
+def dtype_record_110(f: BINARY_FILE, skip: bool = False) -> void:
     '''dtype generator for record type 110'''
     d = f.read(8)
     n = d[6] * 256 + d[7]
     l = 44 + 264 * n
     f.seek(l - 8 if skip else -8, 1)
     if skip:
-        return
+        return NULL_VOID
     result = empty(1, [
-        ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'c'),
-        ('n_blocks', '>i2'), ('unused2', 'S2'), ('baseline', 'S2'),
-        ('file_num', '>i2'), ('root_code', 'S6'), ('index', '>i4'),
-        ('ap', '>i4'), ('flag', '>i4'), ('status', '>i4'),
-        ('bitshift', '>f4'), ('frac_bitshift', '>f4'),
-        ('data', dtype_cells, (n,))
+        ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'c'), ('n_blocks', '>i2'), ('unused2', 'S2'),
+        ('baseline', 'S2'), ('file_num', '>i2'), ('root_code', 'S6'), ('index', '>i4'), ('ap', '>i4'), ('flag', '>i4'),
+        ('status', '>i4'), ('bitshift', '>f4'), ('frac_bitshift', '>f4'), ('data', dtype_cells, (n,))
     ])
     if f.readinto(result) != result.itemsize:
         raise EOFError('end of file reached while reading record 110')
     return result[0]
 
-def dtype_record_120(f, skip=False):
+
+def dtype_record_120(f: BINARY_FILE, skip: bool = False)  -> void:
     '''dtype generator for record type 120'''
     d = f.read(8)
     n, t, l = d[6] * 256 + d[7], d[5], 40
-    dt = [
-        ('record_id', 'S3'), ('record_ver', 'S2'), ('type', 'c'),
-        ('n_lags', '>i2'), ('baseline', 'S2'), ('root_code', 'S6'),
-        ('index', '>i4'), ('ap', '>i4'), ('flag', '>i4'), ('status', '>i4'),
-        ('fr_delay', '>i4'), ('delay_rate', '>i4')
+    dt: list[tuple] = [
+        ('record_id', 'S3'), ('record_ver', 'S2'), ('type', 'c'), ('n_lags', '>i2'), ('baseline', 'S2'),
+        ('root_code', 'S6'), ('index', '>i4'), ('ap', '>i4'), ('flag', '>i4'),
+        ('status', '>i4'), ('fr_delay', '>i4'), ('delay_rate', '>i4')
     ]
     # counts_per_lag
     if t == 1:
         l += 16 * n
         if skip:
             f.seek(l - 8, 1)
-            return
+            return NULL_VOID
         dt.append(('counts_per_lag', [
-            ('cos_cor', '>i4'), ('cos_bits', '>i4'),
-            ('sin_cor', '>i4'), ('sin_bits', '>i4')
+            ('cos_cor', '>i4'), ('cos_bits', '>i4'), ('sin_cor', '>i4'), ('sin_bits', '>i4')
         ], (n,)))
     # counts_global
     elif t == 2:
         l += 8 + 8 * n
         if skip:
             f.seek(l - 8, 1)
-            return
+            return NULL_VOID
         dt.extend([
-            ('cos_bits', '>i4'), ('sin_bits', '>i4'),
-            ('lag_tags', [('cos_cor', '>i4'), ('sin_cor', '>i4')], (n,))
+            ('cos_bits', '>i4'), ('sin_bits', '>i4'), ('lag_tags', [('cos_cor', '>i4'), ('sin_cor', '>i4')], (n,))
         ])
     # auto_global
     elif t == 3:
         l += 8 + 4 * n
         if skip:
             f.seek(l - 8, 1)
-            return
-        dt.extend([
-            ('cos_bits', '>i4'), ('unused', 'S4'), ('cos_cor', '>i4', (n,))
-        ])
+            return NULL_VOID
+        dt.extend([('cos_bits', '>i4'), ('unused', 'S4'), ('cos_cor', '>i4', (n,))])
     # auto_per_lag
     elif t == 4:
         l += 8 * n
         if skip:
             f.seek(l - 8, 1)
-            return
+            return NULL_VOID
         dt.append(('auto_per_lag', [
             ('cos_cor', '>i4'), ('cos_bits', '>i4')
         ], (n,)))
@@ -220,7 +224,7 @@ def dtype_record_120(f, skip=False):
         l += 8 * n
         if skip:
             f.seek(l - 8, 1)
-            return
+            return NULL_VOID
         dt.append(('spectral', 'c8', (n,)))
         dt[8] = ('weight', '>f4')
     else:
@@ -231,7 +235,8 @@ def dtype_record_120(f, skip=False):
         raise EOFError('end of file reached while reading record 120')
     return result[0]
 
-def dtype_record_212(f, skip=False):
+
+def dtype_record_212(f: BINARY_FILE, skip: bool = False)  -> void:
     '''dtype generator for record type 212'''
     d = f.read(8)
     n = d[6] * 256 + d[7]
@@ -240,24 +245,24 @@ def dtype_record_212(f, skip=False):
     l = 16 + phasor.itemsize * n
     f.seek(l - 8 if skip else -8, 1)
     if skip:
-        return
+        return NULL_VOID
     result = empty(1, [
-        ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'c'),
-        ('n_ap', '>i2'), ('first_ap', '>i2'), ('channel', '>i2'),
-        ('sbd_chan', '>i2'), ('unused2', 'S2'), ('data', phasor, (n,))
+        ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'c'), ('n_ap', '>i2'), ('first_ap', '>i2'),
+        ('channel', '>i2'), ('sbd_chan', '>i2'), ('unused2', 'S2'), ('data', phasor, (n,))
     ])
     if f.readinto(result) != result.itemsize:
         raise EOFError('end of file reached while reading record 212')
     return result[0]
 
-def dtype_record_220(f, skip=False):
+
+def dtype_record_220(f: BINARY_FILE, skip: bool = False)  -> void:
     '''dtype generator for record type 220'''
     d = f.read(12)
     n = (d[8] * 256 + d[9]) * (d[10] * 256 + d[11])
     l = 12 + n
     f.seek(l - 12 if skip else -12, 1)
     if skip:
-        return
+        return NULL_VOID
     result = empty(1, [
         ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'S3'),
         ('width', '>2i'), ('height', '>2i'), ('fplot', 'c', (n,))
@@ -266,7 +271,8 @@ def dtype_record_220(f, skip=False):
         raise EOFError('end of file reached while reading record 220')
     return result[0]
 
-def dtype_record_221(f, skip=False):
+
+def dtype_record_221(f: BINARY_FILE, skip: bool = False)  -> void:
     '''dtype generator for record type 221'''
     d = f.read(12)
     n = d[11] + 256 * (d[10] + 256 * (d[9] + 256 * d[8]))
@@ -281,7 +287,7 @@ def dtype_record_221(f, skip=False):
     l = 12 + n
     f.seek(l - 12 if skip else -12, 1)
     if skip:
-        return
+        return NULL_VOID
     result = empty(1, [
         ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'c'),
         ('padded', '>i2'), ('ps_len', '>i4'), ('ps_plot', 'c', (n,))
@@ -290,7 +296,8 @@ def dtype_record_221(f, skip=False):
         raise EOFError('end of file reached while reading record 221')
     return result[0]
 
-def dtype_record_222(f, skip=False):
+
+def dtype_record_222(f: BINARY_FILE, skip: bool = False)  -> void:
     '''dtype generator for record type 222'''
 
     setstring_length, cf_length = frombuffer(f.read(24), '>i4', 6)[4:6]
@@ -299,120 +306,96 @@ def dtype_record_222(f, skip=False):
     n = setstring_length + cf_length + 8
     f.seek(n if skip else -24, 1)
     if skip:
-        return
+        return NULL_VOID
     result = empty(1, [
-        ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'c'),
-        ('padded', '>i2'), ('setstring_hash', '>i4'), ('control_hash', '>i4'),
-        ('setstring_length', '>i4'), ('cf_length', '>i4'),
-        ('setstring', 'S%d' % setstring_length),
-        ('cf', 'S%d' % cf_length), ('padding', 'S8')
+        ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'c'), ('padded', '>i2'), ('setstring_hash', '>i4'),
+        ('control_hash', '>i4'), ('setstring_length', '>i4'), ('cf_length', '>i4'),
+        ('setstring', 'S%d' % setstring_length), ('cf', 'S%d' % cf_length), ('padding', 'S8')
     ])
     if f.readinto(result) != result.itemsize:
         raise EOFError('end of file reached while reading record 222')
     return result[0]
 
-def dtype_record_230(f, skip=False):
+
+def dtype_record_230(f: BINARY_FILE, skip: bool = False)  -> void:
     '''dtype generator for record type 230'''
     sys.stderr.write('mk4: untested: type 230 record\n')
     d = f.read(8)
     n = d[6] * 256 + d[7]
     l = 24 + 16 * n
-    f.seek(l - 8 if skip else -8)
+    f.seek(l - 8 if skip else -8, 1)
     if skip:
-        return
+        return NULL_VOID
     result = empty(1, [
-        ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'c'),
-        ('n_spec_pts', '>i2'), ('frq', '>i4'), ('ap', '>i4'),
-        ('lsb_weight', '>f4'), ('usb_weight', '>f4'), ('xpower', '>c16', (n,))
+        ('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'c'), ('n_spec_pts', '>i2'), ('frq', '>i4'),
+        ('ap', '>i4'), ('lsb_weight', '>f4'), ('usb_weight', '>f4'), ('xpower', '>c16', (n,))
     ])
     if f.readinto(result) != result.itemsize:
         raise EOFError('end of file reached while reading record 230')
     return result[0]
 
+
 _rec_start = [('record_id', 'S3'), ('record_ver', 'S2'), ('unused', 'S3')]
-_rec_ap_start = _rec_start + [
-    ('baseline', 'S2'), ('root_code', 'S6'), ('index', '>u4'), ('ap', '>u4')
-]
-# dtype_record  {(record, subtype): (dtype|func(file)=>rec), ...}
-dtype_record: Mapping[Tuple[int, int], Union[_dtype, Callable[[str], void]]] = {
+_rec_ap_start = _rec_start + [('baseline', 'S2'), ('root_code', 'S6'), ('index', '>u4'), ('ap', '>u4')]
+
+
+dtype_record: dict[tuple[int, int], _dtype[void] | Callable[..., void]] = {
     (0, 0): dtype_record_000,
     (0, 1): dtype_record_000,
     (100, 0): _dtype(_rec_start + [
-        ('proc_time', dtype_date), ('baseline', 'S2'), ('rootname', 'S34'),
-        ('qcode', 'S2'), ('unused2', 'S6'), ('pct_done', '>f4'),
-        ('start', dtype_date), ('stop', dtype_date), ('n_drec', '>i4'),
-        ('n_index', '>i4'), ('n_lags', '>i2'), ('n_blocks', '>i2')
+        ('proc_time', dtype_date), ('baseline', 'S2'), ('rootname', 'S34'), ('qcode', 'S2'), ('unused2', 'S6'),
+        ('pct_done', '>f4'), ('start', dtype_date), ('stop', dtype_date), ('n_drec', '>i4'), ('n_index', '>i4'),
+        ('n_lags', '>i2'), ('n_blocks', '>i2')
     ]),
     (101, 0): dtype_record_101,
     (110, 0): dtype_record_110,
     (120, 0): dtype_record_120,
     (130, 0): _dtype(_rec_ap_start + [
-        ('enabled', '>u4'), ('occurred', '>u4'),
-        ('x_su_id', '>i4'), ('x_ch_id', '>i4'), ('x_cf_num', '>i4'),
+        ('enabled', '>u4'), ('occurred', '>u4'), ('x_su_id', '>i4'), ('x_ch_id', '>i4'), ('x_cf_num', '>i4'),
         ('x_checksum', '>i4'), ('x_in_bd_link', '>i4'), ('x_in_bd_sync', '>i4'),
-        ('y_su_id', '>i4'), ('y_ch_id', '>i4'), ('y_cf_num', '>i4'),
-        ('y_checksum', '>i4'), ('y_in_bd_link', '>i4'), ('y_in_bd_sync', '>i4'),
-        ('head_tape_past_end', '>i4'), ('head_tape_3_carry', '>i4'),
+        ('y_su_id', '>i4'), ('y_ch_id', '>i4'), ('y_cf_num', '>i4'), ('y_checksum', '>i4'),
+        ('y_in_bd_link', '>i4'), ('y_in_bd_sync', '>i4'), ('head_tape_past_end', '>i4'), ('head_tape_3_carry', '>i4'),
         ('tail_tape_past_end', '>i4'), ('tail_tape_3_carry', '>i4')
     ]),
     (131, 0): _dtype(_rec_ap_start + [('link_status', '>u4', 64)]),
     (141, 0): _dtype(_rec_ap_start + [
-        ('su_id', '>u4'), ('ch_id', '>u4'), ('cf_num', '>u4'),
-        ('delay_err', '>i4'), ('delay_err_rate', '>i4'),
+        ('su_id', '>u4'), ('ch_id', '>u4'), ('cf_num', '>u4'), ('delay_err', '>i4'), ('delay_err_rate', '>i4'),
         ('phase', '>i4'), ('phase_rate', '>i4'), ('phase_acc', '>i4'),
-        ('phase_log_inc_period', '>i4'), ('phase_k_acc_seg_len', '>i4'),
-        ('sideband', '>i4'), ('oversampling_factor', '>i4'),
-        ('checksum', '>u4'), ('flags', '>u4')
+        ('phase_log_inc_period', '>i4'), ('phase_k_acc_seg_len', '>i4'), ('sideband', '>i4'),
+        ('oversampling_factor', '>i4'), ('checksum', '>u4'), ('flags', '>u4')
     ]),
     (142, 0): _dtype(_rec_ap_start + [
-        ('phase_adj', '>u4'),
-        ('phase_inc_clk_div', '>u4'), ('phase_rate_inc_cnt', '>u4'),
-        ('phase', '>i4'), ('phase_rate', '>i4'), ('phase_acc', '>i4'),
-        ('x_delay', '>i4'), ('x_delay_rate', '>i4'),
-        ('y_delay', '>i4'), ('y_delay_rate', '>i4'),
-        ('b_delay', '>i4'), ('b_delay_rate', '>i4'), ('tape_pos', '>u4'),
-        ('x_dly_rate_sign', '>u4'), ('y_dly_rate_sign', '>u4'),
-        ('b_dly_rate_sign', '>u4'), ('udr', '>u4'), ('unused2', 'S4')
-    ]),
-    (143, 0): _dtype(_rec_ap_start + [
-        ('phase_adj', '>u4'),
-        ('phase_inc_clk_div', '>u4'), ('phase_rate_inc_cnt_final', '>u4'),
-        ('phase_rate_final', '>i4'), ('phase_final', '>i4'),
-        ('phase_initial', '>i4'),
-        ('x_delay_final', '>i4'), ('x_delay_initial', '>i4'),
-        ('y_delay_final', '>i4'), ('y_delay_initial', '>i4'),
-        ('b_delay_final', '>i4'), ('b_delay_initial', '>i4'),
-        ('tape_pos_final', '>u4'), ('tape_err', '>u4'), ('udr', '>u4'),
+        ('phase_adj', '>u4'), ('phase_inc_clk_div', '>u4'), ('phase_rate_inc_cnt', '>u4'),
+        ('phase', '>i4'), ('phase_rate', '>i4'), ('phase_acc', '>i4'), ('x_delay', '>i4'), ('x_delay_rate', '>i4'),
+        ('y_delay', '>i4'), ('y_delay_rate', '>i4'), ('b_delay', '>i4'), ('b_delay_rate', '>i4'), ('tape_pos', '>u4'),
+        ('x_dly_rate_sign', '>u4'), ('y_dly_rate_sign', '>u4'), ('b_dly_rate_sign', '>u4'), ('udr', '>u4'),
         ('unused2', 'S4')
     ]),
+    (143, 0): _dtype(_rec_ap_start + [
+        ('phase_adj', '>u4'), ('phase_inc_clk_div', '>u4'), ('phase_rate_inc_cnt_final', '>u4'),
+        ('phase_rate_final', '>i4'), ('phase_final', '>i4'), ('phase_initial', '>i4'), ('x_delay_final', '>i4'),
+        ('x_delay_initial', '>i4'), ('y_delay_final', '>i4'), ('y_delay_initial', '>i4'), ('b_delay_final', '>i4'),
+        ('b_delay_initial', '>i4'), ('tape_pos_final', '>u4'), ('tape_err', '>u4'), ('udr', '>u4'), ('unused2', 'S4')
+    ]),
     (144, 0): _dtype(_rec_ap_start + [
-        ('su_id_ex', '>u4'), ('su_id_rx', '>u4'),
-        ('ch_id_ex', '>u4'), ('ch_id_rx', '>u4'),
-        ('cf_num_ex', '>u4'), ('cf_num_rx', '>u4'),
-        ('checksum_ex', '>u4'), ('checksum_rx', '>u4')
+        ('su_id_ex', '>u4'), ('su_id_rx', '>u4'), ('ch_id_ex', '>u4'), ('ch_id_rx', '>u4'),
+        ('cf_num_ex', '>u4'), ('cf_num_rx', '>u4'), ('checksum_ex', '>u4'), ('checksum_rx', '>u4')
     ]),
     (150, 0): _dtype(_rec_ap_start + [('qcode', 'S2'), ('unused2', 'S6')]),
     (200, 0): _dtype(_rec_start + [
-        ('software_revision', '>i2', 10),
-        ('experiment_number', '>i4'), ('experiment_name', 'S32'),
-        ('scan_name', 'S32'), ('corr_name', 'S8'), ('scan_time', dtype_date),
-        ('start_offset', '>i4'), ('stop_offset', '>i4'),
-        ('corr_time', dtype_date), ('ffit_proc_time', dtype_date),
-        ('ffit_ref_time', dtype_date)
+        ('software_revision', '>i2', 10), ('experiment_number', '>i4'), ('experiment_name', 'S32'),
+        ('scan_name', 'S32'), ('corr_name', 'S8'), ('scan_time', dtype_date), ('start_offset', '>i4'),
+        ('stop_offset', '>i4'), ('corr_time', dtype_date), ('ffit_proc_time', dtype_date), ('ffit_ref_time', dtype_date)
     ]),
     (201, 0): _dtype(_rec_start + [
-        ('source', 'S32'), ('coord', dtype_sky_coord), ('epoch', '>i2'),
-        ('unused2', 'S2'), ('coord_time', dtype_date),
-        ('ra_rate', '>f8'), ('dec_rate', '>f8'),
-        ('pulsar_phase', '>f8', 4), ('pulsar_epoch', '>f8'),
+        ('source', 'S32'), ('coord', dtype_sky_coord), ('epoch', '>i2'), ('unused2', 'S2'), ('coord_time', dtype_date),
+        ('ra_rate', '>f8'), ('dec_rate', '>f8'), ('pulsar_phase', '>f8', 4), ('pulsar_epoch', '>f8'),
         ('dispersion', '>f8')
     ]),
     (202, 0): _dtype(_rec_start + [
-        ('baseline', 'S2'), ('station_id', 'S2', 2), ('station_name', 'S8', 2),
-        ('tape', 'S8', 2), ('nlags', '>i2'), ('position', '>f8', (3, 2)),
-        ('u', '>f8'), ('v', '>f8'), ('uf', '>f8'), ('vf', '>f8'),
-        ('clock', '>f4', 2), ('clock_rate', '>f4', 2),
-        ('instrument_delay', '>f4', 2), ('z_atm_delay', '>f4', 2),
+        ('baseline', 'S2'), ('station_id', 'S2', 2), ('station_name', 'S8', 2), ('tape', 'S8', 2), ('nlags', '>i2'),
+        ('position', '>f8', (3, 2)), ('u', '>f8'), ('v', '>f8'), ('uf', '>f8'), ('vf', '>f8'),
+        ('clock', '>f4', 2), ('clock_rate', '>f4', 2), ('instrument_delay', '>f4', 2), ('z_atm_delay', '>f4', 2),
         ('elevation', '>f4', 2), ('azimuth', '>f4', 2)
     ]),
     (203, 0): _dtype(_rec_start + [('channels', dtype_chan, 32)]),
@@ -444,72 +427,53 @@ dtype_record: Mapping[Tuple[int, int], Union[_dtype, Callable[[str], void]]] = {
         ('ffit_chans', dtype_ffit_chan, 64)  # Fourfit channel id info
     ]),
     (206, 0): _dtype(_rec_start + [
-        ('start', dtype_date), ('first_ap', '>i2'), ('last_ap', '>i2'),
-        ('accepted', dtype_sidebands, 16),
-        ('integration_time', '>f4'), ('accept_ratio', '>f4'),
-        ('discard', '>f4'), ('reasons', dtype_sidebands, (8, 16)),
-        ('rate_size', '>i2'), ('mbd_size', '>i2'), ('sbd_size', '>i2'),
-        ('unused2', 'S6')
+        ('start', dtype_date), ('first_ap', '>i2'), ('last_ap', '>i2'), ('accepted', dtype_sidebands, 16),
+        ('integration_time', '>f4'), ('accept_ratio', '>f4'), ('discard', '>f4'), ('reasons', dtype_sidebands, (8, 16)),
+        ('rate_size', '>i2'), ('mbd_size', '>i2'), ('sbd_size', '>i2'), ('unused2', 'S6')
     ]),
     (206, 1): _dtype(_rec_start + [
-        ('start', dtype_date), ('first_ap', '>i2'), ('last_ap', '>i2'),
-        ('accepted', dtype_sidebands, 16), ('weights', dtype_sbweights, 16),
-        ('integration_time', '>f4'), ('accept_ratio', '>f4'),
+        ('start', dtype_date), ('first_ap', '>i2'), ('last_ap', '>i2'), ('accepted', dtype_sidebands, 16),
+        ('weights', dtype_sbweights, 16), ('integration_time', '>f4'), ('accept_ratio', '>f4'),
         ('discard', '>f4'), ('reasons', dtype_sidebands, (8, 16)),
-        ('rate_size', '>i2'), ('mbd_size', '>i2'), ('sbd_size', '>i2'),
-        ('unused2', 'S6')
+        ('rate_size', '>i2'), ('mbd_size', '>i2'), ('sbd_size', '>i2'), ('unused2', 'S6')
     ]),
     (206, 2): _dtype(_rec_start + [
-        ('start', dtype_date), ('first_ap', '>i2'), ('last_ap', '>i2'),
-        ('accepted', dtype_sidebands, 64),('weights', dtype_sbweights, 64),
-        ('integration_time', '>f4'), ('accept_ratio', '>f4'),
+        ('start', dtype_date), ('first_ap', '>i2'), ('last_ap', '>i2'), ('accepted', dtype_sidebands, 64),
+        ('weights', dtype_sbweights, 64), ('integration_time', '>f4'), ('accept_ratio', '>f4'),
         ('discard', '>f4'), ('reasons', dtype_sidebands, (8, 64)),
-        ('rate_size', '>i2'), ('mbd_size', '>i2'), ('sbd_size', '>i2'),
-        ('unused2', 'S6')
+        ('rate_size', '>i2'), ('mbd_size', '>i2'), ('sbd_size', '>i2'), ('unused2', 'S6')
     ]),
     (207, 0): _dtype(_rec_start + [
         ('pc_amp', dtype_sbandf, (2, 16)), ('pc_phase', dtype_sbandf, (2, 16)),
-        ('pc_freq', dtype_sbandf, (2, 16)), ('pc_rate', '>f4', 2),
-        ('err_rate', '>f4', (2, 16))
+        ('pc_freq', dtype_sbandf, (2, 16)), ('pc_rate', '>f4', 2), ('err_rate', '>f4', (2, 16))
     ]),
     (207, 1): _dtype(_rec_start + [
-        ('pc_mode', '>i4'), ('unused2', '>i4'),
-        ('pc_amp', dtype_sbandf, (2, 16)), ('pc_phase', dtype_sbandf, (2, 16)),
-        ('pc_offset', dtype_sbandf, (2, 16)),
-        ('pc_freq', dtype_sbandf, (2, 16)), ('pc_rate', '>f4', 2),
+        ('pc_mode', '>i4'), ('unused2', '>i4'), ('pc_amp', dtype_sbandf, (2, 16)), ('pc_phase', dtype_sbandf, (2, 16)),
+        ('pc_offset', dtype_sbandf, (2, 16)), ('pc_freq', dtype_sbandf, (2, 16)), ('pc_rate', '>f4', 2),
         ('err_rate', '>f4', (2, 16))
     ]),
     (207, 2): _dtype(_rec_start + [
         ('pc_mode', '>i4'), ('unused2', '>i4'),
-        ('pc_amp', dtype_sbandf, (2, 64)), ('pc_phase', dtype_sbandf, (2, 64)),
-        ('pc_offset', dtype_sbandf, (2, 64)),
-        ('pc_freq', dtype_sbandf, (2, 64)), ('pc_rate', '>f4', 2),
-        ('err_rate', '>f4', (2, 64))
+        ('pc_amp', dtype_sbandf, (2, 64)), ('pc_phase', dtype_sbandf, (2, 64)), ('pc_offset', dtype_sbandf, (2, 64)),
+        ('pc_freq', dtype_sbandf, (2, 64)), ('pc_rate', '>f4', 2), ('err_rate', '>f4', (2, 64))
     ]),
-    (208, 0): _dtype(_rec_start + [
-        ('quality', 'c'), ('errcode', 'c'), ('tape_qcode', 'c', 6),
-        ('apriori_delay', '>f8'), ('apriori_rate', '>f8'),
-        ('apriori_accel', '>f8'), ('total_mbd', '>f8'), ('total_sbd', '>f8'),
-        ('total_rate', '>f8'), ('total_mbd_ref', '>f8'),
-        ('total_sbd_ref', '>f8'), ('total_rate_ref', '>f8'),
-        ('resid_mbd', '>f4'), ('resid_sbd', '>f4'), ('resid_rate', '>f4'),
-        ('mbd_err', '>f4'), ('sbd_err', '>f4'), ('rate_err', '>f4'),
-        ('ambiguity', '>f4'), ('amplitude', '>f4'), ('inc_seg_amp', '>f4'),
-        ('inc_chan_amp', '>f4'), ('snr', '>f4'), ('prob_false', '>f4'),
+    (208, 0): _dtype([
+        ('record_id', 'S3'), ('record_ver', 'S2'), ('pol_hint', 'S3'), ('quality', 'c'), ('errcode', 'c'),
+        ('tape_qcode', 'c', 6), ('apriori_delay', '>f8'), ('apriori_rate', '>f8'), ('apriori_accel', '>f8'),
+        ('total_mbd', '>f8'), ('total_sbd', '>f8'), ('total_rate', '>f8'), ('total_mbd_ref', '>f8'),
+        ('total_sbd_ref', '>f8'), ('total_rate_ref', '>f8'), ('resid_mbd', '>f4'), ('resid_sbd', '>f4'),
+        ('resid_rate', '>f4'), ('mbd_err', '>f4'), ('sbd_err', '>f4'), ('rate_err', '>f4'), ('ambiguity', '>f4'),
+        ('amplitude', '>f4'), ('inc_seg_amp', '>f4'), ('inc_chan_amp', '>f4'), ('snr', '>f4'), ('prob_false', '>f4'),
         ('total_phase', '>f4'), ('resid_phase', '>f4')
     ]),
-    (208, 1): _dtype(_rec_start + [
-        ('quality', 'c'), ('errcode', 'c'), ('tape_qcode', 'c', 6),
-        ('apriori_delay', '>f8'), ('apriori_rate', '>f8'),
-        ('apriori_accel', '>f8'), ('total_mbd', '>f8'), ('total_sbd', '>f8'),
-        ('total_rate', '>f8'), ('total_mbd_ref', '>f8'),
-        ('total_sbd_ref', '>f8'), ('total_rate_ref', '>f8'),
-        ('resid_mbd', '>f4'), ('resid_sbd', '>f4'), ('resid_rate', '>f4'),
-        ('mbd_err', '>f4'), ('sbd_err', '>f4'), ('rate_err', '>f4'),
-        ('ambiguity', '>f4'), ('amplitude', '>f4'), ('inc_seg_amp', '>f4'),
-        ('inc_chan_amp', '>f4'), ('snr', '>f4'), ('prob_false', '>f4'),
-        ('total_phase', '>f4'), ('total_phase_ref', '>f4'),
-        ('resid_phase', '>f4'), ('tec_err', '>f4')
+    (208, 1): _dtype([
+        ('record_id', 'S3'), ('record_ver', 'S2'), ('pol_hint', 'S3'), ('quality', 'c'), ('errcode', 'c'),
+        ('tape_qcode', 'c', 6), ('apriori_delay', '>f8'), ('apriori_rate', '>f8'), ('apriori_accel', '>f8'),
+        ('total_mbd', '>f8'), ('total_sbd', '>f8'), ('total_rate', '>f8'), ('total_mbd_ref', '>f8'),
+        ('total_sbd_ref', '>f8'), ('total_rate_ref', '>f8'), ('resid_mbd', '>f4'), ('resid_sbd', '>f4'),
+        ('resid_rate', '>f4'), ('mbd_err', '>f4'), ('sbd_err', '>f4'), ('rate_err', '>f4'), ('ambiguity', '>f4'),
+        ('amplitude', '>f4'), ('inc_seg_amp', '>f4'), ('inc_chan_amp', '>f4'), ('snr', '>f4'), ('prob_false', '>f4'),
+        ('total_phase', '>f4'), ('total_phase_ref', '>f4'), ('resid_phase', '>f4'), ('tec_err', '>f4')
     ]),
     (210, 0): _dtype(_rec_start + [('amp_phase', dtype_polars, 16)]),
     (210, 1): _dtype(_rec_start + [('amp_phase', dtype_polars, 64)]),
@@ -521,76 +485,58 @@ dtype_record: Mapping[Tuple[int, int], Union[_dtype, Callable[[str], void]]] = {
     (230, 0): dtype_record_230,
     (300, 0): _dtype(_rec_start + [
         ('id', 'c'), ('station_id', 'S2'), ('name', 'S32'), ('unused2', 'c'),
-        ('model_start', dtype_date), ('model_interval', '>f4'),
-        ('n_splines', '>i2'), ('unused3', 'S2')
+        ('model_start', dtype_date), ('model_interval', '>f4'), ('n_splines', '>i2'), ('unused3', 'S2')
         # TODO Why isn't `unused3` in the C struct?
     ]),
     (301, 0): _dtype(_rec_start + [
-        ('interval', '>i2'), ('chan_id', 'S32'), ('unused2', 'S6'),
-        ('delay_spline', '>f8', 6)
+        ('interval', '>i2'), ('chan_id', 'S32'), ('unused2', 'S6'), ('delay_spline', '>f8', 6)
     ]),
     (302, 0): _dtype(_rec_start + [
-        ('interval', '>i2'), ('chan_id', 'S32'), ('unused2', 'S6'),
-        ('phase_spline', '>f8', 6)
+        ('interval', '>i2'), ('chan_id', 'S32'), ('unused2', 'S6'), ('phase_spline', '>f8', 6)
     ]),
     (303, 0): _dtype(_rec_start + [
-        ('interval', '>i2'), ('chan_id', 'S32'), ('unused2', 'S6'),
-        ('azimuth', '>f8', 6), ('elevation', '>f8', 6),
-        ('parallactic_angle', '>f8', 6),
-        ('u', '>f8', 6), ('v', '>f8', 6), ('w', '>f8', 6)
+        ('interval', '>i2'), ('chan_id', 'S32'), ('unused2', 'S6'), ('azimuth', '>f8', 6), ('elevation', '>f8', 6),
+        ('parallactic_angle', '>f8', 6), ('u', '>f8', 6), ('v', '>f8', 6), ('w', '>f8', 6)
     ]),
     (304, 0): _dtype(_rec_start + [
         ('time', dtype_date), ('duration', '>f4'),
         ('track_stats', [
-            ('error_count', '>i4'),
-            ('frames', '>i4'),
-            ('bad_frames', '>i4'),
-            ('slip_sync', '>i4'),
-            ('missing_sync', '>i4'),
-            ('crc_error', '>i4')
+            ('error_count', '>i4'), ('frames', '>i4'), ('bad_frames', '>i4'), ('slip_sync', '>i4'),
+            ('missing_sync', '>i4'), ('crc_error', '>i4')
         ], 64)
     ]),
     (306, 0): _dtype(_rec_start + [
         ('time', dtype_date), ('duration', '>f4'),
         ('state_counts', [
-            ('chan_id', 'S32'), ('big_pos', '>i4'), ('pos', '>i4'),
-            ('neg', '>i4'), ('big_neg', '>i4')
+            ('chan_id', 'S32'), ('big_pos', '>i4'), ('pos', '>i4'), ('neg', '>i4'), ('big_neg', '>i4')
         ], 16)
     ]),
     (307, 0): _dtype(_rec_start + [
-        ('su', '>i4'), ('unused0', 'S4'), ('tot', '>f8'), ('rot', '>f8'),
-        ('accum_period', '>f8'), ('frame_count', '>u4'),
-        ('counts', [('count', '>u4', 8), ('val_count', '>u4')], 16),
-        ('unused1', 'S4')
+        ('su', '>i4'), ('unused0', 'S4'), ('tot', '>f8'), ('rot', '>f8'), ('accum_period', '>f8'),
+        ('frame_count', '>u4'), ('counts', [('count', '>u4', 8), ('val_count', '>u4')], 16), ('unused1', 'S4')
     ]),
     (308, 0): _dtype(_rec_start + [
         ('time', dtype_date), ('duration', '>f4'),
-        ('pcal', [
-            ('chan_id', 'S8'), ('frequency', '>f4'),
-            ('real', '>f4'), ('imaginary', '>f4')
-        ], 32)
+        ('pcal', [('chan_id', 'S8'), ('frequency', '>f4'), ('real', '>f4'), ('imaginary', '>f4')], 32)
     ]),
     (309, 0): _dtype(_rec_start + [
         ('su', '>i4'), ('ntones', '>i4'), ('rot', '>f8'), ('acc_period', '>f8'),
-        ('ch_tag', [
-            ('chan_name', 'S8'), ('freq', '>f8'), ('acc', '>i4', (16, 2))
-        ], 16)
+        ('ch_tag', [('chan_name', 'S8'), ('freq', '>f8'), ('acc', '>i4', (16, 2))], 16)
     ]),
     (309, 1): _dtype(_rec_start + [
         ('su', '>i4'), ('ntones', '>i4'), ('rot', '>f8'), ('acc_period', '>f8'),
-        ('ch_tag', [
-            ('chan_name', 'S8'), ('freq', '>f8'), ('acc', '>i4', (64, 2))
-        ], 64)
-    ]),
-    None: None
+        ('ch_tag', [('chan_name', 'S8'), ('freq', '>f8'), ('acc', '>i4', (64, 2))], 64)
+    ])
 }
 
-def BAND(text: str) -> Set[str]:
+
+def BAND(text: str) -> set[str | None]:
     '''Convert text to freq band'''
     text = text.strip()
     return {None} if not text or '*' in text or '?' in text else set(text)
 
-def BASELINE(text: str) -> Tuple[Set[str], str, bool]:
+
+def BASELINE(text: str) -> tuple[set[str], set[str | None], bool]:
     '''Convert text to baseline, freq band, and auto-correlation flag'''
     bl, _, f = text.partition(':')
     if len(bl) <= 2:
@@ -600,7 +546,8 @@ def BASELINE(text: str) -> Tuple[Set[str], str, bool]:
     bl_set = set(bl)
     return bl_set, BAND(f), len(bl) > len(bl_set)
 
-def root2int(code: str) -> str:
+
+def root2int(code: str) -> int:
     '''Convert HOPS Mk4 root code to (usually 4 sec) units since epoch'''
     return ((
         _ROOT2INT[code[5]] + _ROOT2INT[code[4]] * 36 +
@@ -612,21 +559,23 @@ def root2int(code: str) -> str:
         _ROOT2INT_OLD[code[1]] * 456976 + _ROOT2INT_OLD[code[0]] * 11881376
     ))
 
+
 def int2root(i: int, legacy: bool = False) -> str:
     '''Convert (usually 4 sec) units since epoch to HOPS Mk4 root code
 
-    * `legacy` for `a-z` encoding instead of `0-9A-Z` encoding
+    - `legacy` for `a-z` encoding instead of `0-9A-Z` encoding
     '''
     if legacy:
         chars = 'abcdefghijklmnopqrstuvwxyz'
-        s = ''.join(chars[i // 26 ** j % 26] for j in range(5))
-        return s + 'abcdefghijklmnopqrstuvwxyz{|}~'[i // 26 ** 5]
+        return ''.join(chars[i // 26 ** j % 26] for j in range(5)) + 'abcdefghijklmnopqrstuvwxyz{|}~'[i // 26 ** 5]
     chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'
     return ''.join(chars[i // 36 ** j % 36] for j in range(6))
+
 
 def date2datetime(t: str) -> datetime:
     '''Convert `yyyyddd-HHMMSS` format 000 record date to datetime'''
     return datetime.strptime(t[1:15] if t[0] == ' ' else t[0:14], _FMT_DATE)
+
 
 def datetime2dtype(t: datetime) -> ndarray:
     '''Convert `datetime` to Mk4 date 0-dim `dtype_date` array
@@ -634,37 +583,38 @@ def datetime2dtype(t: datetime) -> ndarray:
     The return will have lower precision than the original datetime object,
     but it will always be true that: `datetime2dtype(dtype2datetime(t)) == t`
     '''
-    v = empty(None, dtype_date)
+    v = empty((), dtype_date)
     v['y'], v['d'] = t.year, (t - datetime(t.year, 1, 1)).days + 1
     v['H'], v['M'] = t.hour, t.minute
     v['S'] = (t.second * 1e6 + t.microsecond) / 1e6
     return v
 
+
 def dtype2datetime(t: ndarray) -> datetime:
     '''Convert Mk4 date 0-dim `dtype_date` array to `datetime`'''
-    us = round(t['S'] * 1e6)
-    s = int(3600 * t['H'] + 60 * t['M'] + us // 1000000)
+    us = round(1e6 * float(t['S']))
+    s = int(3600 * int(t['H']) + 60 * int(t['M']) + us // 1000000)
     return datetime(t['y'], 1, 1) + timedelta(int(t['d']) - 1, s, us % 1000000)
 
-def datetime2date(t: datetime, version: int = 0) -> str:
-    '''Convert `datetime` to `yyydddd-HHMMSS` format 000 record date string'''
-    t = f'{t:{_FMT_DATE}}'.encode()
-    return t + b'\x00\x00' if int(version) else b' ' + t + b' '
 
-def get_pol(
-    source: Union[str, bytes, BytesIO, Mapping], multi: bool = False
-) -> Union[str, Set[str]]:
+def datetime2date(t: datetime, version: int = 0) -> bytes:
+    '''Convert `datetime` to `yyydddd-HHMMSS` format 000 record date string'''
+    text = f'{t:{_FMT_DATE}}'.encode()
+    return text + b'\x00\x00' if int(version) else b' ' + text + b' '
+
+
+def get_pol(source: str | bytes | BINARY_FILE | Mapping, multi: bool = False) -> str | set[str]:
     '''Polarization mode(s) for an Mk4 fringe file, e.g. 'RR', 'XY', 'I'
 
-    * `source` may be return from `records({203, 205, 208})`
-    * `multi` returns all polarizations as a set, e.g. if inconsistent
+- `source` may be return from `records(..., id={203, 205, 208})`
+- `multi` returns all polarizations as a set, e.g. if inconsistent
     '''
     # read source
-    source = records(source, (203, 205, 208), True, False)
+    source = records(source, (203, 205, 208), one=True, required=False)
     pols = set()
-    if 208 in source and int(source[208]['record_ver']):
+    if (r208 := source.get(208)) and int(r208['record_ver']):
         # look at fourfit -P parameter
-        pol = source[208]['unused'][1:2]
+        pol = r208['pol_hint'][1:2]
         # provisional HOPS code for I
         if pol == b'_':
             return {'I'} if multi else 'I'
@@ -677,17 +627,15 @@ def get_pol(
                         pols.add(p)
         # look at pass polarization
         else:
-            pol = source[208]['unused'][:1]
+            pol = r208['pol_hint'][:1]
             if b'@' <= pol <= b'C':
                 pols.add(('XX', 'YY', 'XY', 'YX')[pol[0] - 64])
     # inspect, join records 203 and 205 (usually replaces 208 calulation above)
-    if 203 in source and 205 in source:
-        ii = list({
-            j for i in source[205]['ffit_chans']['chans'] for j in i if j >= 0
-        })
+    if (r203 := source.get(203)) and (r205 := source.get(205)):
+        ii = list({j for i in r205['ffit_chans']['chans'] for j in i if j >= 0})
         pols = {
             (ref + rem).decode(errors='replace')
-            for ref, rem in source[203]['channels'][list(ii)]['polarization']
+            for ref, rem in r203['channels'][list(ii)]['polarization']
         }
     # check for inconsistency and return
     if not multi and len(pols) > 1:
@@ -695,14 +643,16 @@ def get_pol(
         raise ValueError(msg)
     return pols if multi else list(pols)[0]
 
-def get_ps(source: Union[str, bytes, BytesIO, Mapping, void]) -> bytearray:
+
+def get_ps(source: str | bytes | BINARY_FILE | RECORDS | void) -> BYTES_LIKE:
     '''PostScript plot data from Mk4 type-2 file
 
-    `source` may be return from `records(221, one=True)`
+    `source` may be return from `records(..., id=221, one=True)`
     '''
-    if isinstance(source, (str, bytes, BytesIO, Mapping)):
+    if not isinstance(source, void):
         source = records(source, 221, True)
     return lzrw3a_decompress(bytes(source['ps_plot'][:source['ps_len']]))
+
 
 def _keep_fringe_stat(st: Mapping, args: argparse.Namespace) -> bool:
     '''Return whether `stat` result matches `argparse` result'''
@@ -723,9 +673,10 @@ def _keep_fringe_stat(st: Mapping, args: argparse.Namespace) -> bool:
         p and st['pol'] not in p
         or args.F and not any(None in f or st['band'] in f for f in args.F)
         or args.E and not any(ecode in (e or '-') for e in args.E)
-         or args.Q and qcode not in ''.join(args.Q)
+        or args.Q and qcode not in ''.join(args.Q)
         or args.S and st['src'] not in args.S
     )
+
 
 def ls(path: str = '.') -> Iterable[str]:
     '''List directory as full paths, return `[]` on error'''
@@ -736,9 +687,10 @@ def ls(path: str = '.') -> Iterable[str]:
     except OSError:
         return []
 
-def rls(paths: Iterable[str] = ('.',), _visited: Set = None) -> Iterator[str]:
+
+def rls(paths: Iterable[str] = ('.',), _visited=None) -> Iterator[str]:
     '''Recursively list directory or file as full paths, ignore errors'''
-    visited = _visited or set()
+    visited: set[tuple[int, int]] = set(_visited or ())
     for path in paths:
         try:
             st = os.stat(path)
@@ -756,15 +708,15 @@ def rls(paths: Iterable[str] = ('.',), _visited: Set = None) -> Iterator[str]:
         else:
             yield path
 
+
 def lzrw3a_decompress(
-    input: Union[bytes, bytearray], depth: int = 3,
-    init: bytes = b'123456789012345678', mult: int = 40543
-) -> bytearray:
+    input: BYTES_LIKE, depth: int = 3, init: bytes = b'123456789012345678', mult: int = 40543
+) -> BYTES_LIKE:
     '''Decompress an LZRW3-A compressed data block
 
-    * `depth` must match compressor hash table depth bits (0..12)
-    * `init` must match compressor initial hash fill
-    * `mult` must match compressor hash multiplier constant
+    - `depth` must match compressor hash table depth bits (0..12)
+    - `init` must match compressor initial hash fill
+    - `mult` must match compressor hash multiplier constant
     '''
     # read copy flag
     flag, i_input, len_input = input[:4], 4, len(input)
@@ -779,7 +731,7 @@ def lzrw3a_decompress(
         raise ValueError('invalid copy flag: 0x' + flag)
     # init output and hash table
     i_out, out = 0, bytearray()
-    hash = [None] * 4096
+    hash: list[int | None] = [None] * 4096
     mask = (1 << (12 - depth)) - 1
     dmask = (1 << depth) - 1
     # loop over groups
@@ -849,10 +801,19 @@ def lzrw3a_decompress(
             control >>= 1
     return out
 
+
+@overload
 def raw_records(
-    source: Union[str, bytes, BytesIO], id: Union[int, Iterable[int]] = None,
-    enumerate: bool = None
-) -> Iterator[Union[void, Tuple[int, void]]]:
+    source: str | bytes | BINARY_FILE, id: int | Iterable[int] | None = None, enumerate: Literal[False] = False
+) -> Iterator[void]: ...
+@overload
+def raw_records(
+    source: str | bytes | BINARY_FILE, id: int | Iterable[int] | None = None, enumerate: Literal[True] = True
+) -> Iterator[tuple[int, void]]: ...
+
+def raw_records(
+    source: str | bytes | BINARY_FILE, id: int | Iterable[int] | None = None, enumerate: bool = False
+) -> Iterator[void | tuple[int, void]]:
     '''Yield records from Mk4 file
 
     `enumerate`  yield `Mk4ID, record` instead of just `record`
@@ -862,7 +823,7 @@ def raw_records(
         with open(source, 'rb') as file:
             yield from raw_records(file, id, enumerate)
             return
-    elif not hasattr(source, 'readinto'):
+    elif isinstance(source, (bytes, bytearray, memoryview)):
         source = BytesIO(source)
     # get IDs
     ids = (None if id is None else set(
@@ -895,11 +856,14 @@ def raw_records(
             source.seek(-5, 1)
             dtype(source, skip=True)
 
+
 def recode(path: str, new_root: str, verbose: bool = False):
     '''Change mk4 file root code'''
     # sort out root code and path
-    r, is_str = new_root, isinstance(new_root, str)
-    broot, sroot = (r.encode(), r) if is_str else (r, r.decode())
+    if isinstance(new_root, str):
+        broot, sroot = new_root.encode(), new_root
+    else:
+        broot, sroot = new_root, new_root.decode()
     if not _RE_BCODE.match(broot):
         raise ValueError(new_root)
     bare_path, _, ext = path.rpartition('.')
@@ -916,7 +880,7 @@ def recode(path: str, new_root: str, verbose: bool = False):
     with open(new_path, 'wb') as file:
         try:
             # copy ovex and log files without editing
-            for rec in records(path):
+            for rec in raw_records(path):
                 # record 000 needs a name change (others do not)
                 if rec['record_id'] == b'000':
                     fn, _, ext = rec['name'].rpartition(b'.')
@@ -930,7 +894,7 @@ def recode(path: str, new_root: str, verbose: bool = False):
                         rec = rec.copy()
                         rec['rootname'] = (fn + b'.' + broot)[:39] + b'\0'
                 # other records (may) need root_code changed
-                elif 'root_code' in rec.dtype.fields:
+                elif rec.dtype.fields and 'root_code' in rec.dtype.fields:
                     rec = rec.copy()
                     rec['root_code'] = broot
                 # write the record
@@ -942,10 +906,11 @@ def recode(path: str, new_root: str, verbose: bool = False):
             if not success:
                 os.remove(new_path)
 
+
 def recode_auto(dirs: Iterable[str], verbose: bool = False):
     '''Recode mk4 directories in a set to prevent basename collision'''
     # find root files
-    roots = {}
+    roots: dict[str, set[str]] = {}
     for dir in dirs:
         found, subdirs = False, []
         for name in os.listdir(dir):
@@ -980,43 +945,106 @@ def recode_auto(dirs: Iterable[str], verbose: bool = False):
                     if fn.endswith('.' + orig_code):
                         recode(os.path.join(dir, fn), code, verbose)
 
-def records(
-    source: Union[str, bytes, BytesIO, Mapping],
-    id: Union[int, Iterable[int]] = None,
-    one: bool = None, required: bool = True
-) -> Union[void, Iterable[void], Mapping[int, Union[Iterable[void], void]]]:
-    '''Read records from Mk4 file to `dict` like `{ID: [record, ...], ...}`
 
-    * `source` will naively return any mapping object without inspection
-    * `one` returns only first records found like `{ID: record, ...}`
-    * `required` raises `ValueError` for unfound IDs
+@overload
+def records(
+    source: str | bytes | BINARY_FILE | RECORDS, id: Iterable[int] | None = None,
+    one: Literal[False] = False, required: bool = True
+) -> dict[int, list[void]]:
+    '''Read records (optionally filtered to `id` list) from a HOPS Mk4 file
+
+    - `one` returns one instead of all records of each type (see overloads)
+    - `required` raises `ValueError` for record not found
+    - `required=False` returns empty list(s) for records not found
     '''
+@overload
+def records(
+    source: str | bytes | BINARY_FILE | RECORDS, id: Iterable[int] | None = None,
+    one: Literal[True] = True, required: Literal[True] = True
+) -> dict[int, void]:
+    '''Read each first scalar record (optionally filtered to `id` list)
+    from a HOPS Mk4 file, raise `ValueError` for record not found
+    '''
+@overload
+def records(
+    source: str | bytes | BINARY_FILE | RECORDS, id: Iterable[int] | None = None,
+    one: Literal[True] = True, required: Literal[False] = False
+) -> dict[int, void | None]:
+    '''
+    Read each first scalar record (optionally filtered to `id` list)
+    from a HOPS Mk4 file, return `None` for records not found
+    '''
+@overload
+def records(
+    source: str | bytes | BINARY_FILE | RECORDS, id: int, one: Literal[False] = False, required: bool = True
+) -> list[void]:
+    '''Read records of type `id` from a HOPS Mk4 file, raise `ValueError` for record not found'''
+@overload
+def records(
+    source: str | bytes | BINARY_FILE | RECORDS, id: int, one: Literal[True] = True, required: Literal[True] = True
+) -> void:
+    '''Read the first scalar record of type `id` from a HOPS Mk4 file, raise `ValueError` for record not found'''
+@overload
+def records(
+    source: str | bytes | BINARY_FILE | RECORDS, id: int, one: Literal[True] = True, required: Literal[False] = False
+) -> void | None:
+    '''Read the first scalar record of type `id` from a HOPS Mk4 file, return `None` for record not found'''
+
+def records(source, id=None, one=False, required=True):  # type: ignore
+    '''Read record(s) from a HOPS Mk4 file
+
+    - `source` is a file path (`str`), binary file content, or previous return
+      from this `records` function
+    - `one=False` (the default) returns with lists of records for each ID
+    - `one=True` returns only the (scalar) first record of each found record
+      type instead of lists of records (see overloads for more details)
+    - `required=True` (the default) raises a `ValueError` for any record
+      specified by `id` but not found in source
+    - `required=False` returns empty list(s) (`one=False`) or
+      `None` (`one=True`) for any records specified by `id` but not found
+    '''
+    # Note: overload type signature is ignored because required=True
+    #       is checked separately and not well-detected by pylance
     # convert to set of IDs
-    iterable_id = id is None or isinstance(id, Iterable)
-    ids = None if id is None else set(id if iterable_id else [id])
+    ids = None if id is None else set(id if isinstance(id, Iterable) else [id])
+    data: dict[int, list[void]] = {}
+    # accept pre-read data from previous records call
     if isinstance(source, Mapping):
-        result = source
+        for i, v in source.items():
+            if ids is None or i in ids:
+                data[i] = [v] if isinstance(v, void) else list(v or [])
     # read as scalars
     elif one:
-        result = {}
-        for i, r in raw_records(source, ids, True):
-            if i not in result:
-                result[i] = r
-                if len(result) == len(ids):
+        for i, rec in raw_records(source, ids, True):
+            if i not in data and (ids is None or i in ids):
+                data[i] = [rec]
+                if ids and len(data) == len(ids):
                     break
     # read as lists
     else:
-        result = {}
-        for i, r in raw_records(source, ids, True):
-            result.setdefault(i, []).append(r)
-        # extract scalars
-        if one is None:
-            result = {i: r if len(r) > 1 else r[0] for i, r in result.items()}
-    # validate and return
-    if required and ids and (missing := ids - set(result)):
-        msg = ', '.join(f'{i:d}' for i in sorted(missing))
-        raise ValueError('record not found: ' + msg)
-    return result if iterable_id else result[id]
+        for i, rec in raw_records(source, ids, True):
+            if ids is None or i in ids:
+                data.setdefault(i, []).append(rec)
+    # validate
+    if required and ids:
+        if missing := [i for i in ids if not data.get(i)]:
+            msg = ', '.join(f'{i:d}' for i in sorted(missing))
+            raise ValueError(f'record not found: {msg}')
+    # return
+    if one:
+        if id is None:
+            return {i: (v or [None])[0] for i, v in data.items()}
+        elif isinstance(id, Iterable):
+            return {i: (data.get(i, []) or [None])[0] for i in id}
+        else:
+            return (data.get(id, []) or [None])[0]
+    elif id is None:
+        return data
+    elif isinstance(id, Iterable):
+        return {i: data.get(i, []) for i in id}
+    else:
+        return data.get(id, [])
+
 
 def ROOTCODE(text):
     '''Validate root code'''
@@ -1024,10 +1052,8 @@ def ROOTCODE(text):
         raise ValueError
     return text
 
-def save_ps(
-    ps: Union[bytes, bytearray], path: str,
-    zoom: float = None, verbose: Union[bool, str] = False
-):
+
+def save_ps(ps: BYTES_LIKE, path: str, zoom: float | None = None, verbose: bool | str = False):
     '''Save PostScript to file with a particular zoom level
 
     `verbose` doubles as source file name if provided as a `str`
@@ -1054,12 +1080,10 @@ def save_ps(
     cmd = [*cmd, '-sOutputFile=' + path, *post, '-']
     if verbose:
         sys.stdout.write(f'{source}{path} ({ext.upper()})\n')
-    subprocess.run(cmd, check=1, input=ps)
+    subprocess.run(cmd, check=True, input=ps)
 
-def show(
-    recs, tab: str = '    ', indent: str = '',
-    suffix: str = '', hanging: bool = False
-):
+
+def show(recs, tab: str = '    ', indent: str = '', suffix: str = '', hanging: bool = False):
     '''Output human-readable representation of returned mk4 record(s)
 
     `recs` is the return from `records`
@@ -1079,7 +1103,7 @@ def show(
         sys.stdout.write(f'{indent}]{suffix}\n')
     elif isinstance(recs, void):
         sys.stdout.write(f'{ind}(\n')
-        for k in recs.dtype.names:
+        for k in recs.dtype.names or ():
             sys.stdout.write(indent + tab + k + ': ')
             show(recs[k], tab=tab, indent=(indent + tab), hanging=True)
         sys.stdout.write(f'{indent}){suffix}\n')
@@ -1088,9 +1112,8 @@ def show(
         recstr = ('\n' + indent).join(repr(recs).split('\n'))
         sys.stdout.write(f'{pre}{recstr}{suffix}\n')
 
-def show_ps(
-    ps: Union[str, bytes, Iterable[Union[str, bytes]]], zoom: float = None
-):
+
+def show_ps(ps: str | bytes | bytearray | Iterable[str | bytes], zoom: float | None = None):
     '''Show a PostScript plot path or content with GhostScript or Preview
 
     `ps` treats `str` as path and `bytes` or `bytearray` as content
@@ -1102,16 +1125,14 @@ def show_ps(
             if isinstance(data, str):
                 paths.append(data)
             else:
+                assert isinstance(data, (bytes, bytearray))
                 with open(f'{d}/{i}.ps', 'wb') as f:
                     f.write(data)
                 paths.append(f'{d}/{i}.ps')
                 i += 1
         # use open command on Mac OS without GhostScript
-        if (
-            sys.platform == 'darwin'
-            and not distutils.spawn.find_executable('gs')
-        ):
-            subprocess.run(['open', '-W'] + paths, check=1)
+        if sys.platform == 'darwin' and not shutil.which('gs'):
+            subprocess.run(['open', '-W'] + paths, check=True)
             return
         # use GhostScript otherwise
         env = dict(os.environ)
@@ -1119,41 +1140,43 @@ def show_ps(
             '-sDEVICE=x11alpha -dGraphicsAlphaBits=4 '
             '-dTextAlphaBits=4 -dMaxBitmap=50000000 '
         ) + env.get('GS_OPTIONS', '')).strip()
-        zoom = [f'-r{zoom * 96:0.3f}'] if zoom else []
-        subprocess.run(['gs', '-q', '-dBATCH'] + zoom + paths, check=1, env=env)
+        zoom_arg = [f'-r{zoom * 96:0.3f}'] if zoom else []
+        cmd = ['gs', '-q', '-dBATCH'] + zoom_arg + paths
+        subprocess.run(cmd, check=True, env=env)
 
-def stat(
-    source: Union[str, bytes, BytesIO, void], path: str = None
-) -> Mapping[str, Any]:
+
+def stat(source: str | bytes | BINARY_FILE | RECORDS, path: str | None = None) -> dict[str, Any]:
     '''Return basic info about an Mk4 fringe file
 
-    * `path` is optional to provide path name if `source` is not a `str`
+    - `path` is optional to provide path name if `source` is not a `str`
 
     Result keys/values are:
 
-    * `exp`: `str` = session name
-    * `num`: `int` = HOPS session number
-    * `scan`: `str` = scan name
-    * `b`: `(str, str)` = baseline (1-char Mk4IDs)
-    * `bl`: `(str, str)` = baseline (2-char station IDs)
-    * `baseline`: `(str, str)` = baseline (station names)
-    * `band`: `str` = frequency bands (`'X'`, `'ABCD'`)
-    * `pol`: `str` = polarization (`'XX'`, `'RR'`, `'I'`)
-    * `root`: `str` = root code
-    * `run`: `int` = HOPS run number
-    * `src`: `str` = source name
-    * `time`: `datetime` = scan observation start time
-    * `ecode`: `str` = error code (`'G'`, `''`)
-    * `qcode`: `int` = quality code
-    * `dir`: `str` = file path directory
-    * `bn`: `str` = file path basename
-    * `path`: `str` = file path
+    - `exp`: `str` = session name
+    - `num`: `int` = HOPS session number
+    - `scan`: `str` = scan name
+    - `b`: `(str, str)` = baseline (1-char Mk4IDs)
+    - `bl`: `(str, str)` = baseline (2-char station IDs)
+    - `baseline`: `(str, str)` = baseline (station names)
+    - `band`: `str` = frequency bands (`'X'`, `'ABCD'`)
+    - `pol`: `str` = polarization (`'XX'`, `'RR'`, `'I'`)
+    - `root`: `str` = root code
+    - `run`: `int` = HOPS run number
+    - `src`: `str` = source name
+    - `time`: `datetime` = scan observation start time
+    - `ecode`: `str` = error code (`'G'`, `''`)
+    - `qcode`: `int` = quality code
+    - `dir`: `str` = file path directory
+    - `bn`: `str` = file path basename
+    - `path`: `str` = file path
     '''
     # read records
-    r = records(source, [0, 200, 201, 202, 203, 205, 208], True, False)
+    r = records(source, [0, 200, 201, 202, 203, 205, 208], True, True)
     # get and parse path
+    path0: str
     path0 = r[0]['name'].partition(b'\0')[0].decode(errors='replace').strip()
-    path = path or source and isinstance(source, str) or path0
+    if not path:
+        path = source if source and isinstance(source, str) else path0
     parts = os.path.basename(path0).split('.')
     root = parts[-1].strip() or '??????'
     run = parts[-2].strip() or '?' if len(parts) > 1 else '?'
@@ -1186,52 +1209,40 @@ def stat(
         'bn': os.path.basename(path) or '?'
     }
 
+
 def main():
     '''Run as script'''
-    parser = argparse.ArgumentParser(description=__doc__.partition('\n')[0])
+    parser = argparse.ArgumentParser()
+    parser.description = (__doc__ or '').partition('\n')[0]
     subs = parser.add_subparsers(dest='action', required=True)
     mkhelp = lambda t: {'help': t, 'description': t.capitalize()}
     # dump
     sub = subs.add_parser('dump', **mkhelp('print human readable records'))
+    sub.add_argument('SOURCE', nargs='+', help='mk4 file path or mk4 record number to read from file')
     sub.add_argument(
-        'SOURCE', nargs='+',
-        help='mk4 file path or mk4 record number to read from file'
-    )
-    sub.add_argument(
-        '-1', '--one', action='store_true',
-        help='only display one record of each type from each file (faster)'
+        '-1', '--one', action='store_true', help='only display one record of each type from each file (faster)'
     )
     # cf
     sub = subs.add_parser('cf', **mkhelp('print cf file used for fringing'))
     sub.add_argument('SOURCE', nargs='*', help='mk4 fringe file path')
     sub.add_argument(
-        '--verbatim', '-v', action='store_true',
-        help='output from mk4 file verbatim, usually without any newlines'
+        '--verbatim', '-v', action='store_true', help='output from mk4 file verbatim, usually without any newlines'
     )
     # fix
     sub = subs.add_parser('fix', **mkhelp('fix mk4 name collisions'))
     sub.add_argument('SOURCE', nargs='+', help='mk4 file path')
-    sub.add_argument(
-        '--verbose', '-v', action='store_true', help='show details'
-    )
+    sub.add_argument('--verbose', '-v', action='store_true', help='show details')
     # recode
     sub = subs.add_parser('recode', **mkhelp('copy with new root code'))
     sub.add_argument('ROOTCODE', type=ROOTCODE, help='new root code')
     sub.add_argument('SOURCE', nargs='+', help='original mk4 file path')
-    sub.add_argument(
-        '--verbose', '-v', action='store_true', help='show details'
-    )
+    sub.add_argument('--verbose', '-v', action='store_true', help='show details')
     # plot
     sub = subs.add_parser(
-        'plot', **mkhelp('view or extract plot from Mk4 fringe file(s)'),
-        formatter_class=argparse.RawTextHelpFormatter
+        'plot', **mkhelp('view or extract plot from Mk4 fringe file(s)'), formatter_class=argparse.RawTextHelpFormatter
     )
-    sub.add_argument(
-        'SOURCE', nargs='*', default=('.',), help='Mk4 type-2 file path'
-    )
-    sub.add_argument(
-        '--verbose', '-v', action='store_true', help='show details'
-    )
+    sub.add_argument('SOURCE', nargs='*', default=('.',), help='Mk4 type-2 file path')
+    sub.add_argument('--verbose', '-v', action='store_true', help='show details')
     sub.add_argument(
         '--ps', '--eps', '-o', dest='save_as', action='store_const', default='',
         const='-', help='print PostScript plot to STDOUT (instead of GUI)'
@@ -1240,10 +1251,7 @@ def main():
         default_zoom = float(os.environ.get('HOPS_ZOOM', '100'))
     except ValueError:
         default_zoom = 100.0
-    sub.add_argument(
-        '--zoom', '-z', type=float, default=default_zoom,
-        help='zoom percent level (default 100)'
-    )
+    sub.add_argument('--zoom', '-z', type=float, default=default_zoom, help='zoom percent level (default 100)')
     sub.add_argument(
         '--save', '-s', dest='save_as', action='store_const', default='',
         const='{name}.eps', help='alias for --save-as={name}.eps'
@@ -1266,47 +1274,29 @@ def main():
         '  {bn}        Mk4 file basename\n'
     ))
     sub.add_argument(
-        '--png', action='store_const', dest='save_as', const='{name}.png',
-        help='same as --save-as \'{name}\.png'
+        '--png', action='store_const', dest='save_as', const='{name}.png', help='same as --save-as \'{name}.png\''
     )
     sub.add_argument(
-        '--jpg', action='store_const', dest='save_as', const='{name}.jpg',
-        help='same as --save-as \'{name}\.jpg'
+        '--jpg', action='store_const', dest='save_as', const='{name}.jpg', help='same as --save-as \'{name}.jpg\''
     )
     sub.add_argument(
-        '--jpeg', action='store_const', dest='save_as', const='{name}.jpeg',
-        help='same as --save-as \'{name}\.jpeg'
+        '--jpeg', action='store_const', dest='save_as', const='{name}.jpeg', help='same as --save-as \'{name}.jpeg\''
     )
     sub.add_argument(
-        '--tiff', action='store_const', dest='save_as', const='{name}.tiff',
-        help='same as --save-as \'{name}\.tiff'
+        '--tiff', action='store_const', dest='save_as', const='{name}.tiff', help='same as --save-as \'{name}.tiff\''
     )
     sub.add_argument(
-        '--pdf', action='store_const', dest='save_as', const='{name}.pdf',
-        help='same as --save-as \'{name}\.pdf'
+        '--pdf', action='store_const', dest='save_as', const='{name}.pdf', help='same as --save-as \'{name}.pdf\''
     )
     grp = sub.add_argument_group('filtering arguments')
     grp.add_argument(
-        '-B', '-b', type=BASELINE, action='append', metavar='AB:X',
-        help='baseline and (optionally) frequency band'
+        '-B', '-b', type=BASELINE, action='append', metavar='AB:X', help='baseline and (optionally) frequency band'
     )
-    grp.add_argument(
-        '-F', type=BAND, metavar='X', action='append', help='frequency band'
-    )
-    grp.add_argument(
-        '-P', metavar='POL', action='append',
-        help='polarization product (e.g. XX, RR, I)'
-    )
-    grp.add_argument(
-        '-E', metavar='ECODE', action='append',
-        help='error code(s) (? any errors, - for no errors)'
-    )
-    grp.add_argument(
-        '-Q', metavar='QCODE', action='append', help='quality code(s)'
-    )
-    grp.add_argument(
-        '-S', metavar='SRC', action='append', help='radio source name'
-    )
+    grp.add_argument('-F', type=BAND, metavar='X', action='append', help='frequency band')
+    grp.add_argument('-P', metavar='POL', action='append', help='polarization product (e.g. XX, RR, I)')
+    grp.add_argument('-E', metavar='ECODE', action='append', help='error code(s) (? any errors, - for no errors)')
+    grp.add_argument('-Q', metavar='QCODE', action='append', help='quality code(s)')
+    grp.add_argument('-S', metavar='SRC', action='append', help='radio source name')
     args = parser.parse_args()
     # fix
     if args.action == 'fix':
@@ -1324,7 +1314,7 @@ def main():
                 sys.stderr.write(f'\rplotting fringe {i} / {len(paths)}')
                 sys.stderr.flush()
             # read records and filter scan
-            r = records(src_path, [0, 200, 201, 202, 203, 205, 208, 221], 1)
+            r = records(src_path, [0, 200, 201, 202, 203, 205, 208, 221], True)
             st = stat(r, src_path)
             if _keep_fringe_stat(st, args):
                 plotted += 1
@@ -1392,19 +1382,18 @@ def main():
         ids_str = ', '.join(map(str, sorted(ids)))
         ids_str = ids_str and f', [{ids_str}]'
         # read STDIN
-        if '-' in paths or '' in paths:
-            stdin = sys.stdin.buffer.read()
+        stdin: bytes = sys.stdin.buffer.read() if '-' in paths or '' in paths else b''
         # loop over paths
         for path in paths:
             one = ', one=True' if args.one else ''
             # read file
             if path in '-':
                 p = 'sys.stdin'
-                r = records(stdin, ids or None, args.one)
+                file = stdin
             else:
                 p = repr(path)
-                with open(path, 'rb') as file:
-                    file = file.read()
+                with open(path, 'rb') as f:
+                    file = f.read()
             # show file
             try:
                 sys.stdout.write(f'records({p}{ids_str}{one}) = ')
@@ -1412,6 +1401,7 @@ def main():
             except BrokenPipeError:
                 sys.stderr.close()
                 raise
+
 
 if __name__ == '__main__':
     try:

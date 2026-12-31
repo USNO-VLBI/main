@@ -15,21 +15,21 @@ examples:
 ```
 '''
 
-from typing import Iterable, Iterator, Mapping, Union
-import collections.abc
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 import os
 import re
 import vlbi
 
 DEFAULT_PATH = os.path.join(vlbi.ROOT, 'etc')
 
-class CatMapDict(collections.abc.MutableMapping):
+
+class CatMapDict(MutableMapping[str, str]):
     '''Map of case-insensitive alias to real values'''
 
-    def __init__(self, data: Mapping[str, str] = ()):
-        if isinstance(data, Mapping):
-            data = data.items()
-        self._data = {k.lower(): (k, v) for k, v in data or ()}
+    def __init__(self, data: Mapping[str, str] | Iterable[tuple[str, str]] | None = None):
+        self._data: dict[str, tuple[str, str]] = {}
+        if data:
+            self.update(data)
 
     def __getitem__(self, key: str) -> str:
         try:
@@ -49,8 +49,8 @@ class CatMapDict(collections.abc.MutableMapping):
     def __len__(self) -> int:
         return len(self._data)
 
-    def __contains__(self, key: str) -> bool:
-        return key.lower() in self._data
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and key.lower() in self._data
 
     def __repr__(self) -> str:
         v = ', '.join(repr(k) + ': ' + repr(v) for k, v in self._data.values())
@@ -59,26 +59,28 @@ class CatMapDict(collections.abc.MutableMapping):
     def __str__(self) -> str:
         return ''.join(f'{k} => {v}\n' for k, v in self._data.values())
 
+
 class CatMap:
     f'''Map of station (stn) and source (src) aliases to real values
 
-    * Each `source` may be a file/dir path, open file or list of file lines
-    * Default `source` is `{DEFAULT_PATH!r}`
+    - Each `source` may be a file/dir path, open file or list of file lines
+    - Default `source` is `{DEFAULT_PATH!r}`
     '''
 
     _re_comment = re.compile(r'#.*')
     _re_catmap = re.compile(r'(?:^|[._-])cat[._-]?map(?:[._-]|$)', re.I)
 
     def __init__(
-        self, *source: Union[str, Iterable[str]], verbose: bool = False,
-        stn: Mapping[str, str] = None, src: Mapping[str, str] = None
+        self, *source: str | Iterable[str], verbose: bool = False,
+        stn: Mapping[str, str] | Iterable[tuple[str, str]] | None = None,
+        src: Mapping[str, str] | Iterable[tuple[str, str]] | None = None
     ):
         self.stn = CatMapDict(stn)
         self.src = CatMapDict(src)
         for f in source or [DEFAULT_PATH]:
             self.ingest(f, verbose)
 
-    def ingest(self, source: Union[str, Iterable[str]], verbose=False):
+    def ingest(self, source: str | Iterable[str], verbose: bool = False):
         '''Read cat-map file into self
 
         * `source` is a file/dir path, open file or list of file lines
@@ -112,9 +114,7 @@ class CatMap:
     def __str__(self) -> str:
         stn = src = ''
         if self.stn:
-            stn = '\n# stations:\n'
-            stn += ''.join(f'stn: {k} => {v}\n' for k, v in self.stn.items())
+            stn = '\n# stations:\n' + ''.join(f'stn: {k} => {v}\n' for k, v in self.stn.items())
         if self.src:
-            src = '\n# sources:\n'
-            src += ''.join(f'src: {k} => {v}\n' for k, v in self.src.items())
+            src = '\n# sources:\n' + ''.join(f'src: {k} => {v}\n' for k, v in self.src.items())
         return ((stn + src).strip() or '# empty cat-map file') + '\n'

@@ -26,15 +26,19 @@ examples:
     }, epoch=datetime.datetime(2022, 7, 28, 18, 30))
 '''
 
+from __future__ import annotations
 from datetime import datetime, timedelta
-from typing import Callable, Iterable, Literal, Mapping, Tuple, Union
-from typing import NamedTuple
+from typing import Callable, Iterable, Literal, Mapping, NamedTuple, TYPE_CHECKING, Union
 import argparse
 import os
 import re
 import stat
 import sys
 from vlbi import ROOT
+
+if TYPE_CHECKING:
+    from numpy import float64
+    from numpy.typing import NDArray
 
 # Phillip's favorite log file clock line:
 # na254ny.log: 9807014320724/gps-fmout/++;;;;;;;/;;o/?/++9.999981265E-001
@@ -45,15 +49,12 @@ MAX_LOG_JUMPBACK = timedelta(14)
 
 # Header line containing log file's year, for use with 9-digit time stamps:
 # 364154936;MARK IV Field System Version  8.2 matera20 1997 72435701
-RE_HEADER = re.compile(r'''
-    .*mark\ [^\ ]*\ field\ system\ version\ *[\d.]+\ [^\ ]+\ *(\d{4})\b
-''', re.X).match
+RE_HEADER = re.compile(r'.*mark\ [^\ ]*\ field\ system\ version\ *[\d.]+\ [^\ ]+\ *(\d{4})\b', re.X).match
 
 # Time stamp with format yyyy.ddd.HH:MM:SS.00, yydddHHMMSS00, or dddHHMMSS
-RE_TIMESTAMP = r'(?:\d{4}\.\d{3}\.\d{2}:\d{2}:\d{2}\.\d{2}|\d{9}(?:\d{4})?)\b'
-RE_TIMESTAMP = re.compile(RE_TIMESTAMP).match
+RE_TIMESTAMP = re.compile(r'(?:\d{4}\.\d{3}\.\d{2}:\d{2}:\d{2}\.\d{2}|\d{9}(?:\d{4})?)\b').match
 
-RE_TYPE = r'''
+_R_TYPE = r'''
     (?:
         gps|(?:h-?)?maser|dbe|dbbcout[0-9]?|(?:fm|form(?:atter)?)(?:oun?t)
         |mk[345]b?|bd|BD|stm|st1pps|tac|pps|dot
@@ -63,7 +64,7 @@ RE_TYPE = r'''
 # groups: source, target, suffix, value, prefix, unit, clock_time
 RE_OFFSET = re.compile(rf'''
     # source, separator, target, suffix
-    \b({RE_TYPE})(?:-|2|_|\ |\bto\b|\b2\b)*({RE_TYPE})(.*?)
+    \b({_R_TYPE})(?:-|2|_|\ |\bto\b|\b2\b)*({_R_TYPE})(.*?)
 
     # offset value
     # >= 2 digit integers to filter spurious 1-digit integer between key/value
@@ -85,25 +86,24 @@ RE_SKD_SUBNET = re.compile(r'^Subnet\s+(.*)', re.M | re.I)
 RE_SKD_STATION = re.compile(r'^P\s+(\S\S)\s', re.M)
 RE_VEX_COMMENT = re.compile(r'\*.*')
 RE_VEX_CLOCK = re.compile(r'(?:^|(?<=;))\s*clock_early\s*=([^;]*)', re.S)
-RE_VEX_DEF = r'(?:^|(?<=;))\s*def\s*([^;]*);((?:(?!\s*enddef\b)[^;]*;)*)'
-RE_VEX_DEF = re.compile(RE_VEX_DEF, re.S)
-RE_VEX_EPOCH = r'\s*(\d{4})y(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?\s*$'
-RE_VEX_EPOCH = re.compile(RE_VEX_EPOCH)
+RE_VEX_DEF = re.compile(r'(?:^|(?<=;))\s*def\s*([^;]*);((?:(?!\s*enddef\b)[^;]*;)*)', re.S)
+RE_VEX_EPOCH = re.compile(r'\s*(\d{4})y(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?\s*$')
 RE_VEX_EXPER = re.compile(r';\s*exper_name\s*=\s*([^;]*)', re.S)
-RE_VEX_START = r';\s*(?:exper_nominal_)?start\s*=\s*([\dydhms]+)'
-RE_VEX_START = re.compile(RE_VEX_START, re.S)
+RE_VEX_START = re.compile(r';\s*(?:exper_nominal_)?start\s*=\s*([\dydhms]+)', re.S)
 
-UNITS = {
-    'milli': 1e-3, 'mili': 1e-3, 'm': 1e-3,
-    'micro': 1e-6, 'mic': 1e-6, 'u': 1e-6, 'nano': 1e-9, 'n': 1e-9
+UNITS = {'milli': 1e-3, 'mili': 1e-3, 'm': 1e-3, 'micro': 1e-6, 'mic': 1e-6, 'u': 1e-6, 'nano': 1e-9, 'n': 1e-9}
+VEX_UNITS = {
+    'psec': 1e-12, 'nsec': 1e-9, 'usec': 1e-6, 'msec': 1e-3, '': 1, 'sec': 1, 'min': 60, 'hr': 3600, 'yr': 31557600
 }
 
 is_sched = lambda p: p.lower().endswith(('.vex', '.ovex', '.skd'))
+
 
 def is_log(path: str) -> bool:
     '''test if path could be a station log'''
     p = os.path.basename(path).lower()
     return len(p) >= 6 and p.endswith('.log') and p.count('.') == 1
+
 
 def info(text: str, verbose: bool = True):
     '''Show verbose info'''
@@ -111,32 +111,37 @@ def info(text: str, verbose: bool = True):
         _i, i_ = ('\033[2m', '\033[22m') if sys.stderr.isatty() else ('', '')
         sys.stderr.write(_i + text.rstrip('\n') + i_ + '\n')
 
+
 def warn(text: str, verbose: bool = True):
     '''Show warning info'''
     if verbose:
         _i, i_ = ('\033[33m', '\033[39m') if sys.stderr.isatty() else ('', '')
         sys.stderr.write(_i + 'WARNING: ' + text.rstrip('\n') + i_ + '\n')
 
+
 class ClockType(NamedTuple):
     '''Source and target clock type for a log's clock entry'''
     source: str  # e.g. "fmout" from fmout-gps
     target: str  # e.g. "gps" from fmout-gps
+
 
 class Clock(NamedTuple):
     '''Epoch and offset in seconds from a single clock reading from the log'''
     epoch: datetime
     offset: float  # seconds
 
+
 class Log(NamedTuple):
     '''Parsed log info'''
-    clocks: Mapping[ClockType, Clock]
+    clocks: Mapping[ClockType, list[Clock]]
     comments: Iterable[str]
+
 
 def read_log(log: Union[str, Iterable[str]]) -> Log:
     '''Convert IVS station log to clock offsets, comments respectively
 
-    * `log` is a file path, lines list, or open text file
-    * comments are apparently clock-related lines which weren't parsed
+    - `log` is a file path, lines list, or open text file
+    - comments are apparently clock-related lines which weren't parsed
     '''
     if isinstance(log, str):
         with open(log, encoding='utf-8', errors='replace') as file:
@@ -156,9 +161,7 @@ def read_log(log: Union[str, Iterable[str]]) -> Log:
         # pre-filter to gps/maser lines
         if not ('gps' in l or 'maser' in l or 'tac' in l or 'pps' in l or 'bd' in l):
             # scan more deeply for comments
-            if ('dbe' in l or 'dbbc' in l or 'form' in l or (
-                'mk' in l and ('mk3' in l or 'mk4' in l or 'mk5' in l)
-            )):
+            if ('dbe' in l or 'dbbc' in l or 'form' in l or ('mk' in l and ('mk3' in l or 'mk4' in l or 'mk5' in l))):
                 comments.append(line)
             continue
         # filter comments
@@ -168,9 +171,10 @@ def read_log(log: Union[str, Iterable[str]]) -> Log:
         # match offset pattern
         for src, tgt, suf, val, pre, unit, epoch in RE_OFFSET(l):
             # remove comment/checklist items
-            if ('less' in suf or 'greater' in suf or 'than' in suf or (
-                not (unit or pre) and ',' in val and not 'e' in val.lower()
-            )):
+            if (
+                'less' in suf or 'greater' in suf or 'than' in suf
+                or (not (unit or pre) and ',' in val and 'e' not in val.lower())
+            ):
                 comments.append(line)
                 continue
             # parse log entry time stamp
@@ -243,9 +247,8 @@ def read_log(log: Union[str, Iterable[str]]) -> Log:
             clocks.setdefault(ClockType(src, tgt), []).append(Clock(t, val))
     return Log(clocks, comments)
 
-def find_files(
-    paths: Iterable[str], valid: Callable[[str], bool], _visited=None
-) -> Iterable[str]:
+
+def find_files(paths: Iterable[str], valid: Callable[[str], bool], _visited=None) -> Iterable[str]:
     '''Find file(s) in `paths` matching `valid(path)`'''
     found, _visited = [], set() if _visited is None else _visited
     for path in [paths] if isinstance(paths, str) else paths:
@@ -263,6 +266,7 @@ def find_files(
             found.extend(find_files(subpaths, valid, _visited))
     return found
 
+
 def vex_epoch(text: str) -> datetime:
     '''Convert date from `####y###d##h##m##s` format to `datetime`'''
     if r := RE_VEX_EPOCH.match(text):
@@ -273,10 +277,7 @@ def vex_epoch(text: str) -> datetime:
             pass
     return datetime.max
 
-VEX_UNITS = {
-    'psec': 1e-12, 'nsec': 1e-9, 'usec': 1e-6, 'msec': 1e-3,
-    '': 1, 'sec': 1, 'min': 60, 'hr': 3600, 'yr': 31557600
-}
+
 def vex_sec(text: str) -> float:
     '''Convert value from `1.5 usec` format to number of seconds'''
     try:
@@ -285,20 +286,23 @@ def vex_sec(text: str) -> float:
     except KeyError as e:
         raise ValueError from e
 
+
 class ClockEarly(NamedTuple):
     '''VEX `clock_early` line'''
     valid: datetime
     offset: float
     epoch: datetime
     rate: float
-    measured: float
+    measured: float | None = None
+
 
 class Sched(NamedTuple):
     '''Schedule file content'''
-    session: str
+    session: str | None
     ambiguity: int
-    start: datetime
+    start: datetime | None
     clocks: Mapping[str, Iterable[ClockEarly]]
+
 
 def read_sched(path: str) -> Sched:
     '''Read a VEX or SKED schedule file'''
@@ -357,7 +361,8 @@ def read_sched(path: str) -> Sched:
                     float(n > 3 and c[3] or 0), vex_sec(c[6]) if n > 6 else None
                 ))
     clocks.update((id, []) for id in stations if id not in clocks)
-    return Sched(session.upper(), ambiguity, start, clocks)
+    return Sched(session.upper() if session else None, ambiguity, start, clocks)
+
 
 def read_scheds(paths: Iterable[str], verbose: bool = False) -> Sched:
     '''Get session name, start time, and stations from schedule files'''
@@ -372,26 +377,29 @@ def read_scheds(paths: Iterable[str], verbose: bool = False) -> Sched:
         })
     return s
 
+
 def total_absolute_deviations(
-    slope_intercept: Tuple[float, float], x: Iterable[float], y: Iterable[float]
+    slope_intercept: NDArray[float64] | tuple[float, float], x: NDArray[float64], y: NDArray[float64]
 ) -> float:
     '''Total absolute deviations (for `scipy.optimize.minimize`)'''
     a, b = slope_intercept
-    return sum(abs(y - (a * x + b)))
+    return float(abs(y - (a * x + b)).sum())
+
 
 class Fit(NamedTuple):
     '''Result from `fit_fmout`
 
-    * all offsets and intercepts are in sec
-    * `mode` is the clock measurement mode (e.g. 'fmout-gps', 'maser-gps')
+    - all offsets and intercepts are in sec
+    - `mode` is the clock measurement mode (e.g. 'fmout-gps', 'maser-gps')
     '''
     peculiar_offset: float = 0.0
-    measured_offset: float = None
-    adjusted_offset: float = None
-    rate: float = None
+    measured_offset: float | None = None
+    adjusted_offset: float | None = None
+    rate: float | None = None
     n: int = 0
-    mode: str = None
-    path: str = None
+    mode: str | None = None
+    path: str | None = None
+
 
 class Fits(NamedTuple):
     '''Session name, map of station ID to fit, and epoch from `fit_fmout`'''
@@ -399,29 +407,30 @@ class Fits(NamedTuple):
     fits: Mapping[str, Fit]
     epoch: datetime
 
+
 def fit_fmout(
     paths: Iterable[str], *,
-    session: str = None,
+    session: str | None = None,
     clock_offsets: str = os.path.join(ROOT, 'etc/clock.offset'),
-    epoch: datetime = None,
+    epoch: datetime | None = None,
     rounds: int = 3,
     avg: Literal['mean', 'median'] = 'median',
     sigma: float = 3,
     delta: float = 1e-06,
-    plot: str = None,
+    plot: str | None = None,
     verbose: bool = False
 ) -> Fits:
     '''Fit fmout data and return station name to fit `dict`, and start time
 
-    * `paths` paths to station logs and VEX/SKD schedule file(s)
-    * `session` override session name
-    * `clock_offsets` path to peculiar offsets file
-    * `epoch` epoch for reported offsets (default: session start)
-    * `rounds` outlier rejection # of rounds
-    * `avg` outlier rejection averaging method
-    * `sigma` outlier rejection threshold (# of standard deviations)
-    * `delta` difference between two points for a clock break
-    * `plot` path in which to save plots
+    - `paths` paths to station logs and VEX/SKD schedule file(s)
+    - `session` override session name
+    - `clock_offsets` path to peculiar offsets file
+    - `epoch` epoch for reported offsets (default: session start)
+    - `rounds` outlier rejection # of rounds
+    - `avg` outlier rejection averaging method
+    - `sigma` outlier rejection threshold (# of standard deviations)
+    - `delta` difference between two points for a clock break
+    - `plot` path in which to save plots
     '''
     # expensive imports
     import numpy as np
@@ -431,20 +440,17 @@ def fit_fmout(
     # read schedule(s)
     sched = read_scheds(paths, verbose)
     session = session.upper() if session else sched.session
-    epoch = epoch or sched.start
+    if not (epoch := epoch or sched.start):
+        raise ValueError('no epoch or session start defined: check the schedule')
     # find logs
     logs = find_files(paths, is_log)
     logs = {path[-6:-4].capitalize(): path for path in logs}
     # read peculiar offsets
-    pecoffs = {}
+    pecoffs: dict[str, float] = {}
     if clock_offsets:
         info(f'reading {clock_offsets}', verbose)
         with open(clock_offsets) as file:
             pecoffstr = file.read()
-            #pecoffs = {
-            #    cols[0].capitalize(): 1e-6 * float(cols[1])
-            #    for cols in (line.split() for line in file) if len(cols) == 4 and not line.startswith('#')
-            #}
         for val in RE_PEC_OFFSET.finditer(pecoffstr):
             pecoffs[val.group(1)] = 1e-6 * float(val.group(2))
     # Read log file for each station, get fmout and time data, mark if log is
@@ -469,7 +475,7 @@ def fit_fmout(
             warn(f'no clock information found for {station} in {log}')
             continue
         src, tgt = prefs[min(prefs)]
-        out = clocks[(src, tgt)]
+        out = clocks[ClockType(src, tgt)]
         mode = f'{src}-{tgt}'
         if 'f' not in src:
             warn(f'station {station} using {mode}', verbose)
@@ -477,10 +483,11 @@ def fit_fmout(
             fits[station] = Fit(pecoffs.get(station, 0), path=log)
             continue
         # Convert measurements and dates to arrays
-        measures = np.array([x[1] for x in out])
+        measures: NDArray[float64] = np.array([x.offset for x in out])
         dates = np.array([(x[0] - epoch).total_seconds() for x in out])
         # Save copy of measurements for plotting
-        orig = measures.copy() if plot else None
+        if plot:
+            orig = measures.copy()
         # Reject outliers with 'nrejects' rounds of 'nsigma' sigma rejection
         avg_func = np.nanmean if avg.lower() == 'mean' else np.nanmedian
         n = 0
@@ -491,7 +498,7 @@ def fit_fmout(
                 break
             n += rejects.size
             measures[rejects] = np.nan
-        info(f'rejected {n} outliers from {station}\n', verbose and n)
+        info(f'rejected {n} outliers from {station}\n', verbose and bool(n))
         # Remove entries after clock breaks (`ytol` chooses how far to break)
         for i, (v0, v1, o) in enumerate(zip(measures, measures[1:], out)):
             if abs(v0 - v1) >= delta:
@@ -501,7 +508,9 @@ def fit_fmout(
                 measures[(i + 1):] = np.nan
                 break
         # Fit line to measurements
-        measured_intercept = adjusted_intercept = rate = None
+        measured_intercept: float = float('nan')
+        adjusted_intercept = None
+        rate = None
         # Mask NaNs for fitting functions
         mask = ~np.isnan(measures)
         n = np.sum(mask)
@@ -525,13 +534,10 @@ def fit_fmout(
             measured_intercept = measures[mask][0]
             adjusted_intercept = pecoffs.get(station, 0) + measured_intercept
         # Update 'statfits'
-        fits[station] = Fit(
-            pecoffs.get(station), measured_intercept, adjusted_intercept,
-            rate, n, mode, log
-        )
+        fits[station] = Fit(pecoffs.get(station, 0.0), measured_intercept, adjusted_intercept, rate, n, mode, log)
         # Make two plots per station: all data, and only good data
         if plot:
-            sess, st = session.lower(), station.lower()
+            sess, st = (session or '').lower(), station.lower()
             for good in [False, True]:
                 # Plot all data
                 if good:
@@ -551,62 +557,47 @@ def fit_fmout(
                     sys.stdout.write(f'writing {path}\n')
                 plt.savefig(path)
                 plt.clf()
-    return Fits(session, fits, epoch)
+    return Fits(session or '', fits, epoch)
+
 
 def DATE(text: str) -> datetime:
     '''Convert text from yyyymmddHHMM or YYYYdddhhmm to datetime'''
     r = r'(\d{4})\D?(?:(\d{3})|(\d\d)\D?(\d\d))\D?(\d\d)?\D?(\d\d)?$'
     if r := re.match(r, text):
         if r[2]:
-            t = datetime(int(r[1]), 1, 1, int(r[5] or 0), int(r[6] or 0))
-            return t + timedelta(int(r[2]) - 1)
-        v = int(r[1]), int(r[3]), int(r[4]), int(r[5] or 0), int(r[6] or 0)
-        return datetime(*v)
+            return datetime(int(r[1]), 1, 1, int(r[5] or 0), int(r[6] or 0)) + timedelta(int(r[2]) - 1)
+        return datetime(int(r[1]), int(r[3]), int(r[4]), int(r[5] or 0), int(r[6] or 0))
     raise ValueError
+
 
 def main():
     '''Run script'''
     # Parse args
-    A = argparse.ArgumentParser(description=__doc__.partition('\n')[0])
+    A = argparse.ArgumentParser(description=(__doc__ or '').partition('\n')[0])
     A.add_argument('path', default='.', nargs='*', help=(
         'paths to station logs and VEX or SKED file, '
         'or session name to find paths automatically (default: %(default)s)'
     ))
-    A.add_argument(
-        '-c', '--clock-offsets', metavar='PATH',
-        default=os.path.join(ROOT, 'etc/clock.offset'),
-        help='peculiar offset file'
-    )
+    A.add_argument('-c', '--clock-offsets', metavar='PATH', default=os.path.join(ROOT, 'etc/clock.offset'), help=(
+        'peculiar offset file'
+    ))
     A.add_argument('-e', '--epoch', type=DATE, metavar='EPOCH', help=(
-        'epoch for reported offsets as an ISO format datetime'
-        ' (default: session start)'
+        'epoch for reported offsets as an ISO format datetime (default: session start)'
+    ))
+    A.add_argument('-p', '--plot', action='store_const', const='.', help='save plots to current working directory')
+    A.add_argument('-P', '--plot-to', metavar='DIR', dest='plot', help='save plots to DIR')
+    A.add_argument('-m', '--median', action='store_const', dest='avg', const='median', default='median', help=(
+        'use median for outlier rejection (the default)'
     ))
     A.add_argument(
-        '-p', '--plot', action='store_const', const='.',
-        help='save plots to current working directory'
+        '-M', '--mean', action='store_const', dest='avg', const='mean', help='use mean for outlier rejection'
     )
+    A.add_argument('-r', '--rounds', metavar='N', type=int, default=3, help='outlier rejection # of rounds')
+    A.add_argument('-s', '--sigma', metavar='σ', type=float, default=3, help=(
+        'outlier rejection threshold (# of standard deviations)'
+    ))
     A.add_argument(
-        '-P', '--plot-to', metavar='DIR', dest='plot', help='save plots to DIR'
-    )
-    A.add_argument(
-        '-m', '--median', action='store_const', dest='avg', const='median',
-        help='use median for outlier rejection (the default)', default='median'
-    )
-    A.add_argument(
-        '-M', '--mean', action='store_const', dest='avg', const='mean',
-        help='use mean for outlier rejection'
-    )
-    A.add_argument(
-        '-r', '--rounds', metavar='N', type=int, default=3,
-        help='outlier rejection # of rounds'
-    )
-    A.add_argument(
-        '-s', '--sigma', metavar='σ', type=float, default=3,
-        help='outlier rejection threshold (# of standard deviations)'
-    )
-    A.add_argument(
-        '-d', '--delta', metavar='SEC', type=float, default=1e-6,
-        help='difference between two points for a clock break'
+        '-d', '--delta', metavar='SEC', type=float, default=1e-6, help='difference between two points for a clock break'
     )
     A.add_argument('-v', '--verbose', action='store_true', help='show details')
     a = A.parse_args()
@@ -615,7 +606,10 @@ def main():
     if len(a.path) == 1 and os.path.sep not in a.path:
         if not os.path.isdir(a.path[0]):
             p = a.path[0].lower()
-            t = re.match(r'([a-zA-Z]*)(.*)', p)[1]
+            if match := re.match(r'([a-zA-Z]*)(.*)', p):
+                t = match[1]
+            else:
+                raise ValueError('path not found')
             a.path = [os.path.join(ROOT, 'run', *i) for i in [[p], [t, p]]]
             a.path = [path for path in a.path if os.path.exists(path)] or a.path
             info(f'using path {",".join(a.path)}', a.verbose)
@@ -651,9 +645,12 @@ def main():
             sys.stdout.write(msg)
         sys.stdout.write('\n')
 
+
 if __name__ == '__main__':
     try:
         main()
+    except ValueError as e:
+        sys.exit(f'Error: {e}')
     except KeyboardInterrupt:
         sys.stderr.write('\n')
         sys.stderr.close()

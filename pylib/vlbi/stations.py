@@ -11,9 +11,8 @@ usage:
 * `ss['Kk'].mk4id` convert regular station ID to HOPS Mk4 ID
 '''
 
-from typing import Iterable, Iterator, Union
 import argparse
-import collections.abc
+from collections.abc import Iterable, Iterator, MutableMapping
 import fnmatch
 import os
 import re
@@ -27,8 +26,8 @@ class Station(tuple):
     '''Details for a VLBI station'''
 
     def __new__(
-        cls, id: str, name: str = None, domes: str = None,
-        cdp: Union[int, str] = None, comment: str = None, mk4id: str = None
+        cls, id: str, name: str | None = None, domes: str | None = None, cdp: int | str | None = None,
+        comment: str | None = None, mk4id: str | None = None
     ):
         if cdp is not None:
             cdp = int(cdp) if isinstance(cdp, int) or cdp.strip('-') else None
@@ -43,8 +42,8 @@ class Station(tuple):
         ))
 
     def updated(
-        self, id: str = None, name: str = None, domes: str = None,
-        cdp: int = None, comment: str = None, mk4id: str = None
+        self, id: str | None = None, name: str | None = None, domes: str | None = None, cdp: int | None = None,
+        comment: str | None = None, mk4id: str | None = None
     ):
         '''Return a copied Station object with updated details'''
         return self.__class__(
@@ -90,8 +89,7 @@ class Station(tuple):
 
     def __repr__(self) -> str:
         return (self.__class__.__name__ + '(' + ', '.join(
-            name + '=' + repr(value)
-            for name, value in zip(self._fields, self) if value is not None
+            name + '=' + repr(value) for name, value in zip(self._fields, self) if value is not None
         ) + ')')
 
     @property
@@ -117,21 +115,16 @@ class Station(tuple):
         cdp = f'{self.cdp:04d}' if self.cdp else '----'
         return f' {id:<2} {name:<8} {domes:<9} {cdp} {self.comment or "-"}\n'
 
-    @property
-    def table(self) -> str:
-        '''convert to table entry line'''
-
     def __str__(self) -> str:
         cdp = f'{self.cdp:04d}' if self.cdp else '----'
-        text = f'{self.mk4id or "-":1} {self.id or "--":<2} '
-        text += f'{self.name or "--------":<8} {self.domes or "---------":<9} '
-        return text + f'{cdp} {self.comment or "-"}\n'
+        text = f'{self.mk4id or "-":1} {self.id or "--":<2} {self.name or "--------":<8} '
+        return text + f'{self.domes or "---------":<9} {cdp} {self.comment or "-"}\n'
 
-class Stations(collections.abc.MutableMapping):
+class Stations(MutableMapping):
     '''Dictionary mapping station ID, Mk4, and name to Station details
 
     * `source` may be a path, Station, or open file/list of lines
-    * `source` defaults to `$CORRROOT/etc` or `.`
+    * `source` defaults to `$CORRSTATIONS` or `.`
 
     usage:
     * `ss = Stations()` reads default stations files
@@ -141,35 +134,37 @@ class Stations(collections.abc.MutableMapping):
     * `ss.get(station='KOKEE', multi=True)` lookup all name matches
     '''
 
-    def __init__(
-        self, *source: Union[str, Iterable[Union[Station, str]]],
-        verbose: bool = False
-    ):
+    def __init__(self, *source: str | Iterable[Station | str], verbose: bool = False):
         self._data = {}
         self.read(*source, verbose=verbose)
 
-    def read(
-        self, *source: Union[str, Iterable[Union[Station, str]]],
-        verbose: bool = False
-    ) -> 'Stations':
+    def read(self, *source: str | Iterable[Station | str], verbose: bool = False) -> 'Stations':
         '''Read data from source into this Stations object, return self
 
         * `source` may be a path, Station, or open file/list of lines
-        * `source` defaults to `$CORRROOT/etc` or `.`
+        * `source` defaults to `$CORRSTATIONS` or `.`
         '''
         # default sources
-        if not source:
+        if source:
+            sources = source
+        elif os.path.isdir(stationdir := vlbi.CORRSTATIONS):
+            sources = [stationdir]
             if os.path.isdir(etc := os.path.join(vlbi.ROOT, 'etc')):
-                source = [etc]
                 for name in os.listdir(etc):
                     if name.endswith('control'):
                         if os.path.isdir(dir := os.path.join(etc, name)):
-                            source.append(dir)
-                source.append('.')
-            else:
-                source = ['.']
+                            sources.append(dir)
+        elif os.path.isdir(etc := os.path.join(vlbi.ROOT, 'etc')):
+            sources = [etc]
+            for name in os.listdir(etc):
+                if name.endswith('control'):
+                    if os.path.isdir(dir := os.path.join(etc, name)):
+                        sources.append(dir)
+            sources.append('.')
+        else:
+            sources = ['.']
         # expand directories
-        for src in source:
+        for src in sources:
             if isinstance(src, Station):
                 self.add(src)
             elif isinstance(src, str):
@@ -188,7 +183,7 @@ class Stations(collections.abc.MutableMapping):
                 self.read_lines(src)
         return self
 
-    def read_lines(self, lines: Iterable[Union[Station, str]]) -> 'Stations':
+    def read_lines(self, lines: Iterable[Station | str]) -> 'Stations':
         '''Read text lines and Stations into this object, return self'''
         for line in lines:
             if isinstance(line, Station):
@@ -258,9 +253,11 @@ class Stations(collections.abc.MutableMapping):
     def __len__(self) -> int:
         return len(self._data)
 
-    def __contains__(self, o: Union[str, Station]) -> bool:
+    def __contains__(self, o: str | Station) -> bool:
         if isinstance(o, Station):
             return o.id in self._data
+        if not isinstance(o, str):
+            return False
         if len(o) == 2:
             return o.capitalize() in self._data
         if len(o) == 1:
@@ -294,58 +291,46 @@ class Stations(collections.abc.MutableMapping):
 
 def main():
     '''Run as script.'''
-    A = argparse.ArgumentParser(description=__doc__.partition('\n\n')[0])
-    A.add_argument('path', nargs='*', help=(
-        'path to stations.m/m.stations/ns-codes.txt file/directories'
-        '(default searches $CORRPATH/etc and .)'
-    ))
+    A = argparse.ArgumentParser(description=(__doc__ or '').partition('\n\n')[0])
     A.add_argument(
-        '--id', action='append',
-        help='filter by 2-char ID (case-insensitive glob)'
+        'path', nargs='*',
+        help='path to stations.m/m.stations/ns-codes.txt file/directories (default searches $CORRSTATIONS and .)'
     )
+    A.add_argument('--id', nargs='*', help='filter by 2-char ID (case-insensitive glob)')
+    A.add_argument('--name', nargs='*', help='filter by name (case-insensitive glob)')
+    A.add_argument('--domes', nargs='*', help='filter by domes (case-insensitive glob)')
+    A.add_argument('--cdp', nargs='*', help='filter by cdp (int)')
+    A.add_argument('--comment', nargs='*', help='filter by comment (case-insensitive glob)')
+    A.add_argument('--mk4id', nargs='*', help='filter by mk4id (case-sensitive)')
     A.add_argument(
-        '--name', action='append',
-        help='filter by name (case-insensitive glob)'
+        '-t', '--table', action='store_const', const='t', default='t', help='output tabular format (default)'
     )
-    A.add_argument(
-        '--domes', action='append',
-        help='filter by domes (case-insensitive glob)'
-    )
-    A.add_argument(
-        '--cdp', action='append', type=int,
-        help='filter by cdp (int)'
-    )
-    A.add_argument(
-        '--comment', action='append',
-        help='filter by comment (case-insensitive glob)'
-    )
-    A.add_argument(
-        '--mk4id', action='append',
-        help='filter by mk4id (case-sensitive)'
-    )
-    A.add_argument(
-        '-t', '--table', action='store_const', const='t', default='t',
-        help='output tabular format (default)'
-    )
-    A.add_argument(
-        '-n', '--ns-codes', dest='table', action='store_const', const='n',
-        help='output ns-codes.txt format'
-    )
-    A.add_argument(
-        '-m', '--m-stations', dest='table', action='store_const', const='m',
-        help='output m.stations format'
-    )
-    A.add_argument(
-        '-s', '--stations-m', dest='table', action='store_const', const='s',
-        help='output stations.m format'
-    )
-    A.add_argument(
-        '-v', '--verbose', action='store_true', help='output details to STDERR'
-    )
+    A.add_argument('-n', '--ns-codes', dest='table', action='store_const', const='n', help='output ns-codes.txt format')
+    A.add_argument('-m', '--m-stations', dest='table', action='store_const', const='m', help='output m.stations format')
+    A.add_argument('-s', '--stations-m', dest='table', action='store_const', const='s', help='output stations.m format')
+    A.add_argument('-v', '--verbose', action='store_true', help='output details to STDERR')
+    A.add_argument('-e', '--session', nargs='*', help='filter by session name(s)')
     a = A.parse_args()
     # read
     stations = Stations(*a.path, verbose=a.verbose)
     # filters
+    if a.session:
+        import vlbi.master  # rest of vlbi.stations works without vlbi.master
+        session_stations = set()
+        for name in a.session:
+            try:
+                session_stations.update(vlbi.master.get_session(name).stations)
+            except KeyError:
+                sys.exit(f'Session not found: {name}')
+        new_stations = []
+        for id in sorted(session_stations):
+            if station := stations.get(id):
+                new_stations.append(station)
+            elif sys.stderr.isatty():
+                sys.stderr.write(f'\033[31mStation not found: {id}\033[39m\n')
+            else:
+                sys.stderr.write(f'Station not found: {id}\n')
+        stations = Stations(new_stations)
     for kind in ['id', 'name', 'domes', 'cdp', 'comment', 'mk4id']:
         if texts := getattr(a, kind):
             # compile pattern(s)

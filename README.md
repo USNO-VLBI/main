@@ -6,7 +6,7 @@
   * Linux (tested under RHEL 7, Ubuntu 18, and Ubuntu 20), or
   * MacOS (tested under OSX 10.15), or
   * partial support for Windows (some modules will work in Windows 10)
-* Python 3.8 or later with `numpy`, `scipy`, `matplotlib`, and `pandas`
+* Python 3.10 or later with `numpy`, `scipy`, `matplotlib`, and `pandas`
   * Ubuntu: `apt install python3-{numpy,scipy,matplotlib,pandas}` covers everything
   * For RHEL, MacOS or Windows, a standard Anaconda python environment should work
 * NASA SKED

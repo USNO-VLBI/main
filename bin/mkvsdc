@@ -13,17 +13,17 @@ import shutil
 import stat
 import sys
 import tempfile
-import typing
+from collections.abc import Iterator
+from typing import NamedTuple
 from subprocess import run, CalledProcessError, PIPE, DEVNULL as NULL
+
 
 write = sys.stderr.write
 EPOCH_MJD = datetime.datetime(1858, 11, 17)
 RE_BADPATH = re.compile(r'^[~-]|[~-]$|[\[\]\{\}\*\?\\]')
 RE_NAME = re.compile(r'[0-9]{8}_[a-z]+[0-9]+[a-z]*_v[0-9]+_swin.tar.bz2', re.I)
-RE_DATE = r'([0-9]{4})y([0-9]+)d(?:([0-9]+)h)?(?:([0-9]+)m)?(?:([0-9]+)s)?'
-RE_DATE = re.compile(RE_DATE, re.I)
-RE_IM = r'^ *scan +\d+ +(?:pointing|phs +ctr +\d+) +src *: *(\S+) *$'
-RE_IM = re.compile(RE_IM, re.I | re.M)
+RE_DATE = re.compile(r'([0-9]{4})y([0-9]+)d(?:([0-9]+)h)?(?:([0-9]+)m)?(?:([0-9]+)s)?', re.I)
+RE_IM = re.compile(r'^ *scan +\d+ +(?:pointing|phs +ctr +\d+) +src *: *(\S+) *$', re.I | re.M)
 RE_INCLUDE = re.compile(r'''(?<=/)([^/.][^/]*\.difx/)?(
     [^./][^/]*\.(calc|flag|im|input|joblist|nodata)|
     (difx|pcal)_[0-9]+_[^/]*
@@ -33,6 +33,7 @@ RE_INPUT = re.compile(r'''
     (?:\ \d*)?\ *:\s*(\S+)\s*$
 ''', re.I | re.M | re.X)
 RE_PROP = re.compile(r'(?<=;)\s*([a-z_]+)\s*=\s*([^\s:;*]+)\s*[;:]', re.I)
+
 
 def cddis_upload(
     src_path: str,
@@ -61,7 +62,7 @@ def cddis_upload(
             cmd += ['-L', f'{url}/login']
             if verbose:
                 write(' '.join(map(shlex.quote, cmd)) + '\n')
-            proc = run(cmd, stdout=PIPE, stderr=NULL, check=1)
+            proc = run(cmd, stdout=PIPE, stderr=NULL, check=True)
             if proc.stdout.strip().lower() != b'welcome to cddis file upload':
                 sys.exit('CDDIS login failed')
             # transfer file
@@ -71,7 +72,7 @@ def cddis_upload(
             cmd += ['-F', f'file[]=@{src_name}', f'{url}/uploadLargeFile/']
             if verbose:
                 write(' '.join(map(shlex.quote, cmd)) + '\n')
-            out = run(cmd, stdout=PIPE, check=1).stdout.lower()
+            out = run(cmd, stdout=PIPE, check=True).stdout.lower()
             ok = b'successful upload:', b'we are completely uploaded and fine'
             if not any(msg in out for msg in ok):
                 tty = sys.stderr.isatty()
@@ -81,7 +82,8 @@ def cddis_upload(
         finally:
             os.chdir(dir0)
 
-class FoundFiles(typing.NamedTuple):
+
+class FoundFiles(NamedTuple):
     '''Files found by `find_files`'''
 
     vex: str
@@ -90,16 +92,17 @@ class FoundFiles(typing.NamedTuple):
     v2d: str
     '''v2d file path'''
 
-    inputs: typing.Mapping[str, str]
+    inputs: dict[str, str]
     '''map of DiFX input file names to paths'''
 
-    others: typing.Mapping[str, str]
+    others: dict[str, str]
     '''map of other DiFX file names to paths'''
+
 
 def find_files(
     dir: str = '.',
-    vex: str = None,
-    v2d: str = None
+    vex: str | None = None,
+    v2d: str | None = None
 ) -> FoundFiles:
     '''Find and sort files in session directory path `dir`'''
     find_vex, find_v2d = not isinstance(vex, str), not isinstance(v2d, str)
@@ -128,12 +131,13 @@ def find_files(
                 ))
     return FoundFiles(vex or vexs[0], v2d or v2ds[0], inputs, others)
 
+
 def link_files(
     dir: str,
     vex: str,
     v2d: str,
-    inputs: typing.Mapping[str, str],
-    others: typing.Mapping[str, str],
+    inputs: dict[str, str],
+    others: dict[str, str],
     mask: int = 0o777,
     verbose: bool = False
 ) -> None:
@@ -145,7 +149,7 @@ def link_files(
         for name, path in paths.items():
             subdir = os.path.dirname(name)
             if subdir:
-                os.makedirs(os.path.join(dir, subdir), exist_ok=1)
+                os.makedirs(os.path.join(dir, subdir), exist_ok=True)
             os.symlink(os.path.realpath(path), os.path.join(dir, name))
             mode = os.stat(path).st_mode
             if (mode & mask) != (0o664 & mask):
@@ -154,17 +158,19 @@ def link_files(
                     write(f'chmod {new_mode:04o} {shlex.quote(path)}\n')
                 os.chmod(path, new_mode)
 
-class Meta(typing.NamedTuple):
+
+class Meta(NamedTuple):
     '''Metadata returned from `make_meta`'''
     start_time: datetime.datetime
     session_code: str
     meta_text: str
 
+
 def make_meta(
-    vex: str,
-    v2d: str,
-    inputs: typing.Mapping[str, str],
-    others: typing.Mapping[str, str],
+    vex_path: str,
+    v2d_path: str,
+    inputs: dict[str, str],
+    others: dict[str, str],
     corr_vers: int = 1,
     verbose: bool = False
 ) -> Meta:
@@ -173,7 +179,7 @@ def make_meta(
     * `inputs` and `others` both map filenames to paths
     '''
     # read VEX file
-    vex, vex_path = collections.defaultdict(list), vex
+    vex = collections.defaultdict(list)
     with open(vex_path) as f:
         for m in RE_PROP.finditer(f.read()):
             vex[m.group(1).lower()].append(m.group(2))
@@ -184,8 +190,8 @@ def make_meta(
     times = set()
     stations, pols = collections.OrderedDict(), collections.OrderedDict()
     for path in inputs.values():
+        mjd = sec = None
         with open(path) as f:
-            mjd = sec = None
             for r in RE_INPUT.finditer(f.read()):
                 key = r.group(1).lower()
                 if key == 'telescope name':
@@ -196,7 +202,8 @@ def make_meta(
                     sec = int(r.group(2), 10)
                 else:
                     pols[r.group(2)] = 1
-            times.add(EPOCH_MJD + datetime.timedelta(mjd, sec))
+        if mjd is not None:
+            times.add(EPOCH_MJD + datetime.timedelta(mjd, sec or 0))
     # read DiFX model files
     sources = set()
     ims = [path for path in others.values() if path.lower().endswith('.im')]
@@ -231,20 +238,21 @@ def make_meta(
     out.append(f'num_inps:   {len(inputs)} ')
     out.append(f'num_files:  {len(others)} ')
     out.append(f'vex_file:   {os.path.basename(vex_path)} ')
-    out.append(f'v2d_file:   {os.path.basename(v2d)} ')
+    out.append(f'v2d_file:   {os.path.basename(v2d_path)} ')
     out.append('#')
     out.append(f'file:       {exp}_meta.txt')
     out.append(f'file:       {os.path.basename(vex_path)}')
-    out.append(f'file:       {os.path.basename(v2d)}')
+    out.append(f'file:       {os.path.basename(v2d_path)}')
     out.extend(f'file:       {i}' for i in inputs)
     out.extend(f'file:       {i}' for i in others)
     return Meta(dt0, exp, '\n'.join(out) + '\n')
 
+
 def make_vsdc(
     src: str, dst: str, *,
     delete: bool = False,
-    vex: str = None,
-    v2d: str = None,
+    vex: str | None = None,
+    v2d: str | None = None,
     release: int = 1,
     verbose: bool = False
 ) -> str:
@@ -266,10 +274,27 @@ def make_vsdc(
     if verbose:
         write(f'finding DiFX files in {shlex.quote(src)}\n')
     vex, v2d, inputs, others = find_files(src, vex, v2d)
+    # filter scans
+    other_map = {}
+    for name in others:
+        other_map.setdefault(name.partition('.')[0], []).append(name)
+    for input in list(inputs):
+        prefix = input.rpartition('.')[0]
+        if (
+            f'{prefix}.im' not in others or
+            f'{prefix}.calc' not in others or
+            not any((
+                i.lower().startswith(f'{prefix}.difx/difx')
+            ) for i in other_map.get(prefix, []))
+        ):
+            del inputs[input]
+            for name in other_map.get(prefix, []):
+                del others[name]
     if not (inputs and others):
         msg = '' if inputs else 'input', '' if others else 'output'
         msg = f'DiFX {", ".join(filter(None, msg))} files not found'
         raise OSError(errno.ENOENT, msg)
+    # say what was found
     if verbose:
         n_input, n_other = len(inputs), 2 + len(others)
         write(f'found {n_input} DiFX input and {n_other} other files\n')
@@ -354,10 +379,11 @@ def make_vsdc(
                 os.rmdir(dir)
     return dst
 
+
 def recursive_list(
     dir: str,
-    _old_news: typing.Set[typing.Tuple[int, int]] = None
-) -> typing.Iterator[str]:
+    _old_news: set[tuple[int, int]] | None = None
+) -> Iterator[str]:
     '''Yield all files in a directory recursively and safely'''
     if not _old_news:
         st = os.stat(dir)
@@ -376,6 +402,7 @@ def recursive_list(
                 yield from recursive_list(path, _old_news)
             elif stat.S_ISREG(st.st_mode):
                 yield path
+
 
 def main() -> None:
     '''Run script'''
@@ -427,6 +454,7 @@ def main() -> None:
         msg = ' '.join(map(shlex.quote, e.cmd))
         write(f'error: {msg}\naborting\n')
         sys.exit(e.returncode)
+
 
 if __name__ == '__main__':
     main()
